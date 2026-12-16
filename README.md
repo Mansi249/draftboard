@@ -2,7 +2,7 @@
 
 ## Phase 2.1 local infrastructure
 
-Compose runs PostgreSQL and SeaweedFS independently of the app. The Phase 1 viewer still keeps files and annotations in browser memory. No application tables or migrations exist yet.
+Compose runs PostgreSQL and SeaweedFS independently of the app. The Phase 1 viewer still keeps files and annotations in browser memory. Phase 2.2 adds the database schema.
 
 | Service | Local address | Named volume | Contents |
 | --- | --- | --- | --- |
@@ -46,7 +46,7 @@ docker compose exec -T postgres psql -U review_app -d document_review -c '\dt'
 .\backend\.venv\Scripts\python.exe scripts\storage.py list
 ```
 
-An empty database and bucket are expected. To see a live test object, run the following command and leave the prompt open.
+Before applying migrations, an empty database and bucket are expected. To see a live test object, run the following command and leave the prompt open.
 
 ```powershell
 .\backend\.venv\Scripts\python.exe scripts\storage.py check --pause
@@ -68,6 +68,40 @@ Use `docker compose stop` and `docker compose up -d --wait` for normal shutdown 
 ### Future upload maintenance
 
 Before any destructive manual upload cleanup, stop every backend instance and keep it stopped until cleanup completes. The future cleanup command must refuse destructive mode if it cannot verify that uploads are stopped. A grace period alone cannot protect an active upload. No cleanup command is implemented in Phase 2.1.
+
+## Phase 2.2 PostgreSQL schema
+
+Start Compose as above. The backend reads the project `.env` regardless of the current directory. Environment variables override file settings. The database host defaults to `127.0.0.1` and `POSTGRES_PORT` is 15432 in the local configuration. Both Alembic and FastAPI use the same SQLAlchemy engine. No password is stored in `alembic.ini`.
+
+### Install and apply the migration
+
+```powershell
+cd C:\Project_2\backend
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m alembic current
+.\.venv\Scripts\python.exe -m alembic check
+```
+
+Alembic manages schema changes. Starting FastAPI does not migrate the database. Revision `0001` creates both tables. PostgreSQL supplies UUIDs and timezone-aware timestamps. The `alembic_version` table records the installed revision.
+
+- `documents` stores the filename, unique object key, content type, positive byte count and image dimensions. Status defaults to `pending` and can also be `ready`. The listing index covers status, creation time and ID.
+- `annotations` references a document with cascading deletion. Each rectangle has a nonnegative origin, positive dimensions and fits within the normalized unit square. Comments must contain a non-whitespace character and have at most 2,000 characters. The retrieval index covers document ID, creation time and annotation ID.
+
+The `get_db` FastAPI dependency yields one synchronous session per request. Write handlers must commit explicitly. Closing the session rolls back unfinished work on success or failure. The existing health endpoint needs no database connection. Document uploads and annotation endpoints remain outside this phase.
+
+### Inspect and test
+
+```powershell
+cd C:\Project_2
+docker compose exec -T postgres psql -U review_app -d document_review -c '\dt'
+docker compose exec -T postgres psql -U review_app -d document_review -c '\d+ documents'
+docker compose exec -T postgres psql -U review_app -d document_review -c '\d+ annotations'
+docker compose exec -T postgres psql -U review_app -d document_review -c 'SELECT * FROM alembic_version;'
+.\backend\.venv\Scripts\python.exe -m pytest -q
+```
+
+The tests require a PostgreSQL role with permission to create databases. They create a unique `review_test_<uuid>` database, run real migrations and constraint checks, then drop that database. Use the test suite for downgrade verification. Downgrading revision `0001` on development would drop both application tables and their data.
 
 ## Phase 1 application
 
