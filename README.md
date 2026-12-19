@@ -147,6 +147,33 @@ $key = Read-Host 'Object key from PostgreSQL'
 
 Run `.\backend\.venv\Scripts\python.exe -m pytest -q` from the project root with both Compose services healthy. Tests create a disposable PostgreSQL database and a private, uniquely named SeaweedFS test bucket. The credentials need permission to create and remove those test resources. Backend tests exercise real S3 transfers and inject failures at specific write and commit boundaries.
 
+## Phase 2.4 annotation persistence
+
+Annotations saved through FastAPI persist in PostgreSQL. The React viewer still uses its own in-memory annotations. Use the backend startup commands in Phase 2.3 and open [Swagger UI](http://127.0.0.1:8000/docs).
+
+1. Execute **GET /documents** and copy a document UUID. If the list is empty, use **POST /documents** to upload a supported image first. A manual upload creates a persistent document.
+2. Under **Annotations**, expand **POST /documents/{document_id}/annotations**. Click **Try it out**, paste the UUID into `document_id`, and execute the example below. Copy the annotation `id` from the 201 response.
+
+```json
+{
+  "x": 0.2,
+  "y": 0.15,
+  "width": 0.4,
+  "height": 0.1,
+  "comment": "Align the heading"
+}
+```
+
+3. Execute **GET /documents/{document_id}/annotations** with the same document ID. It returns the saved annotations in ascending creation time, with UUID as the tie-breaker. Restarting FastAPI preserves the list.
+4. To check isolation, use a second document's ID with the first annotation's ID in **DELETE /documents/{document_id}/annotations/{annotation_id}**. The response is 404 and the original remains visible.
+5. To remove the test annotation, repeat the delete with the correct IDs. Expect 204 and an empty response body. Repeating the delete returns 404.
+
+Use normalized coordinates measured from the top left. The origin must be in [0, 1) and each dimension in (0, 1]. A right or bottom edge that exceeds 1 by at most 1e-12 is corrected before insertion. Larger overflows, nonfinite values, and blank comments return 422. Comments are trimmed and limited to 2,000 characters. For example, changing the sample width to 0.9 exceeds the right edge.
+
+Pending and unknown documents return 404. The API scopes deletes by both UUIDs. This protects against mixing up documents, but the local prototype still has no user authentication or access control.
+
+Run the annotation tests from the project root with `.\backend\.venv\Scripts\python.exe -m pytest -q backend/tests/test_annotations.py`. They use only a temporary PostgreSQL database with synthetic document metadata.
+
 ## Phase 1 application
 
 Tested with Node.js 26.15 and Python 3.15 on Windows. Run these commands in separate PowerShell terminals.
