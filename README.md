@@ -88,7 +88,7 @@ Alembic manages schema changes. Starting FastAPI does not migrate the database. 
 - `documents` stores the filename, unique object key, content type, positive byte count and image dimensions. Status defaults to `pending` and can also be `ready`. The listing index covers status, creation time and ID.
 - `annotations` references a document with cascading deletion. Each rectangle has a nonnegative origin, positive dimensions and fits within the normalized unit square. Comments must contain a non-whitespace character and have at most 2,000 characters. The retrieval index covers document ID, creation time and annotation ID.
 
-The `get_db` FastAPI dependency yields one synchronous session per request. Write handlers must commit explicitly. Closing the session rolls back unfinished work on success or failure. The existing health endpoint needs no database connection. Document uploads and annotation endpoints remain outside this phase.
+The `get_db` FastAPI dependency yields one synchronous session per request. Write handlers must commit explicitly. Closing the session rolls back unfinished work on success or failure. The existing health endpoint needs no database connection.
 
 ### Inspect and test
 
@@ -102,6 +102,50 @@ docker compose exec -T postgres psql -U review_app -d document_review -c 'SELECT
 ```
 
 The tests require a PostgreSQL role with permission to create databases. They create a unique `review_test_<uuid>` database, run real migrations and constraint checks, then drop that database. Use the test suite for downgrade verification. Downgrading revision `0001` on development would drop both application tables and their data.
+
+## Phase 2.3 document API
+
+The API accepts uploads from Swagger UI or an HTTP client. The unchanged Phase 1 React viewer still works entirely in browser memory. This is a local prototype without user authentication. Anyone with access to FastAPI can list documents and request a signed URL. Keep the app on loopback.
+
+### Manual upload and inspection
+
+Use the configured root `.env` and initial Compose setup above. Run these commands in PowerShell.
+
+```powershell
+cd C:\Project_2
+docker compose up -d --wait
+cd backend
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+1. Open [Swagger UI](http://127.0.0.1:8000/docs). Expand **POST /documents**, choose **Try it out**, select one PNG, JPEG or still WebP in the **file** field and click **Execute**. This creates a persistent document. Copy the UUID from the 201 response.
+2. Run **GET /documents** to see ready documents ordered newest first. Use **GET /documents/{document_id}** with the UUID to view that document's metadata. Unknown and pending UUIDs return 404.
+3. In a second terminal, inspect the database record and storage key. Use the same UUID and copy the exact `object_key` from the query result.
+
+```powershell
+cd C:\Project_2
+[guid]$docId = Read-Host 'Document UUID'
+docker compose exec -T postgres psql -U review_app -d document_review -x -c "SELECT * FROM documents WHERE id = '$docId';"
+.\backend\.venv\Scripts\python.exe scripts\storage.py list
+$key = Read-Host 'Object key from PostgreSQL'
+.\backend\.venv\Scripts\python.exe scripts\storage.py head $key
+```
+
+4. In Swagger, execute **GET /documents/{document_id}/image-url** with the UUID. Copy the entire `url` value without quotes into a new browser tab, including its query string. The link grants read access for `S3_PRESIGNED_URL_TTL` seconds (900 by default). Request another link after expiry. Keep links private. Signing is local and does not check object availability. The actual download goes to SeaweedFS.
+
+### Validation and failure behavior
+
+- The default file limit is 10 MiB (`MAX_UPLOAD_BYTES`). The whole multipart request can be at most 64 KiB larger. The API checks declared length and counts incoming bytes. Oversized uploads or images above `MAX_IMAGE_PIXELS` (25 million by default) return 413.
+- Pillow identifies, verifies and decodes image bytes. Filenames must be printable, contain no path separators and match the image format. A declared image type must agree with the bytes. An absent type or `application/octet-stream` is allowed. Empty or corrupt files return 400, unsupported or mismatched types 415, and a missing file 422. Pixel dimensions account for EXIF rotation. Stored bytes are unchanged.
+- The API commits a pending row, uploads to `documents/<uuid>/original.<ext>` without an open database transaction, then commits ready status. A conditional PUT prevents overwrites. The same filename can be uploaded multiple times.
+- A definite PUT rejection removes the pending row. A timeout can mean the object was written, so the row stays hidden for later reconciliation. If promotion fails, the API checks the original ID and key in a fresh transaction with a row lock. A confirmed ready row is returned. Only a confirmed pending upload owned by this request can be compensated. Failure to confirm state leaves storage untouched. Failed object deletion keeps the pending row.
+- Infrastructure errors return 503. After an uncertain result, check the list before retrying to avoid duplicate uploads. There is no general cleanup command or document deletion endpoint in this phase.
+
+### Integration tests
+
+Run `.\backend\.venv\Scripts\python.exe -m pytest -q` from the project root with both Compose services healthy. Tests create a disposable PostgreSQL database and a private, uniquely named SeaweedFS test bucket. The credentials need permission to create and remove those test resources. Backend tests exercise real S3 transfers and inject failures at specific write and commit boundaries.
 
 ## Phase 1 application
 
