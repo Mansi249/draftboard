@@ -1,4 +1,5 @@
 from functools import lru_cache
+from hashlib import sha256
 
 import boto3
 from botocore.config import Config
@@ -29,15 +30,27 @@ def s3_client():
     )
 
 
-def put_image(key: str, data: bytes, content_type: str) -> None:
-    s3_client().put_object(
+def owner_tag(identity: str, key: str) -> str:
+    scope = f"review-v1/{identity}/{settings.s3_bucket}/{key}"
+    return sha256(scope.encode()).hexdigest()
+
+
+def put_image(key: str, data: bytes, content_type: str, owner: str) -> str:
+    result = s3_client().put_object(
         Bucket=settings.s3_bucket, Key=key, Body=data,
         ContentType=content_type, IfNoneMatch="*",
+        Metadata={"review-owner": owner, "review-sha256": sha256(data).hexdigest()},
     )
+    return result["ETag"]
 
 
-def delete_image(key: str) -> None:
-    s3_client().delete_object(Bucket=settings.s3_bucket, Key=key)
+def delete_image(key: str, etag: str, owner: str) -> bool:
+    obj = {"Bucket": settings.s3_bucket, "Key": key}
+    current = s3_client().head_object(**obj)
+    if current["ETag"] != etag or current["Metadata"].get("review-owner") != owner:
+        return False
+    s3_client().delete_object(**obj, IfMatch=etag)
+    return True
 
 
 def image_url(key: str) -> str:

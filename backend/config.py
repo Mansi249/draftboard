@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     s3_presigned_url_ttl: int = Field(gt=0, le=604800)
     max_upload_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
     max_image_pixels: int = Field(default=25_000_000, gt=0)
+    upload_grace_seconds: int = Field(default=3600, gt=0)
 
     @property
     def max_request_bytes(self) -> int:

@@ -202,12 +202,12 @@ async def test_short_ttl_and_cors(client, monkeypatch):
 async def test_pending_committed_before_put(client, test_engine, monkeypatch):
     put = storage.put_image
 
-    def observe(key, data, mime):
+    def observe(key, data, mime, owner):
         assert test_engine.pool.checkedout() == 0
         with Session(test_engine) as observer:
             pending = observer.scalars(select(Document)).one()
             assert pending.status == "pending" and pending.object_key == key
-        put(key, data, mime)
+        return put(key, data, mime, owner)
 
     monkeypatch.setattr(storage, "put_image", observe)
     assert (await upload(client)).status_code == 201
@@ -249,7 +249,7 @@ async def test_put_refused(client, session, monkeypatch, bucket):
 async def test_existing_object_is_never_overwritten_or_compensated(client, session, monkeypatch, bucket):
     doc_id = uuid4()
     key = f"documents/{doc_id}/original.png"
-    storage.put_image(key, b"previous content", "image/png")
+    storage.put_image(key, b"previous content", "image/png", "other-owner")
     monkeypatch.setattr(uploads, "uuid4", lambda: doc_id)
     assert (await upload(client)).status_code == 503
     assert session.scalar(select(Document)) is None
@@ -275,10 +275,10 @@ async def test_failed_promotion_compensated(client, monkeypatch, session, bucket
     fail_commit(monkeypatch, attempt=2)
     remove = storage.delete_image
 
-    def observe(key):
+    def observe(key, etag, owner):
         assert test_engine.pool.checkedout() == 0
         assert keys(bucket) == [key]
-        remove(key)
+        return remove(key, etag, owner)
 
     monkeypatch.setattr(storage, "delete_image", observe)
     assert (await upload(client)).status_code == 503
@@ -308,7 +308,7 @@ async def test_failed_recheck_preserves_valid_image(client, monkeypatch, session
 async def test_failed_cleanup_stays_pending(client, monkeypatch, session, bucket):
     fail_commit(monkeypatch, attempt=2)
 
-    def unavailable(key):
+    def unavailable(key, etag, owner):
         raise ReadTimeoutError(endpoint_url="http://test")
 
     monkeypatch.setattr(storage, "delete_image", unavailable)

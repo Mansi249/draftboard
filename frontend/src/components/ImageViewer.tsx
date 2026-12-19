@@ -32,16 +32,20 @@ export default function ImageViewer({ image, notes, draft, onDraw }: Props) {
 
       function mark(rect: Rect, number?: number) {
         const r = pixels(rect, { width, height })
-        ctx.fillStyle = '#2756ee22'
+        ctx.fillStyle = '#d589392b'
         ctx.fillRect(r.x, r.y, r.width, r.height)
-        ctx.lineWidth = 2
-        ctx.strokeStyle = '#2150df'
         ctx.setLineDash(number ? [] : [5, 3])
+        // A light outer edge keeps the rectangle visible on warm or dark images.
+        ctx.lineWidth = 4
+        ctx.strokeStyle = '#fffcf0'
+        ctx.strokeRect(r.x, r.y, r.width, r.height)
+        ctx.lineWidth = 2
+        ctx.strokeStyle = '#864824'
         ctx.strokeRect(r.x, r.y, r.width, r.height)
         if (number) {
           const x = Math.max(0, Math.min(r.x, width - 24))
           const y = Math.max(0, Math.min(r.y, height - 24))
-          ctx.fillStyle = '#2150df'
+          ctx.fillStyle = '#864824'
           ctx.fillRect(x, y, 24, 24)
           ctx.fillStyle = 'white'
           ctx.font = 'bold 13px sans-serif'

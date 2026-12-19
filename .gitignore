@@ -5,5 +5,8 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .vscode/
+test-results/
+playwright-report/
+.review.lock
 .env*
 !.env.example

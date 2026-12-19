@@ -1,4 +1,5 @@
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -7,11 +8,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
+from maintenance import MaintenanceBusy, guard
 from routers import annotations, documents
 from storage import STORAGE_ERRORS
 from uploads import RequestSizeLimit
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    with guard():
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
 app.add_middleware(RequestSizeLimit)
 app.add_middleware(
     CORSMiddleware,
@@ -37,7 +45,7 @@ async def unavailable(request: Request, exc: Exception):
     return JSONResponse({"detail": "Document service unavailable"}, status_code=503)
 
 
-for error in (SQLAlchemyError, *STORAGE_ERRORS):
+for error in (SQLAlchemyError, MaintenanceBusy, *STORAGE_ERRORS):
     app.add_exception_handler(error, unavailable)
 
 

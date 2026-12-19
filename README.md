@@ -1,8 +1,110 @@
 # Image review
 
+A local visual review app for PNG, JPEG and still WebP images. React displays images on a canvas. FastAPI stores documents and comments in PostgreSQL and keeps image bytes in a private SeaweedFS bucket. Anyone who can reach the API can read and change reviews. Keep all services on loopback.
+
+## Run on Windows
+
+Tested with PowerShell, Node.js 26, Python 3.15 and Docker Desktop using Linux containers. For a new checkout, finish [first setup](#first-setup-on-a-new-machine) first. If you already have the development volumes and `.env`, keep them. Install the updated dependencies once.
+
+```powershell
+cd C:\Project_2
+.\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt -r scripts\requirements.txt
+cd frontend
+npm.cmd ci
+```
+
+Start Docker Desktop, then use two terminals. In the first, start the infrastructure and API.
+
+```powershell
+cd C:\Project_2
+docker compose up -d --wait
+cd backend
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+In the second, start the web app.
+
+```powershell
+cd C:\Project_2\frontend
+npm.cmd run dev -- --host 127.0.0.1 --port 5173 --strictPort
+```
+
+Open [Image review](http://127.0.0.1:5173). Check [API health](http://127.0.0.1:8000/health) and [Swagger UI](http://127.0.0.1:8000/docs) as needed. Stop Vite and Uvicorn with Ctrl+C. From the project root, `docker compose stop` preserves data.
+
+### Review an image
+
+1. Choose **Upload image**. Click a saved document in the library to reopen it.
+2. Drag in any direction. Each dimension must span at least six CSS pixels inside the image. Enter a comment and click **Save**. Only a confirmed write changes the saved list.
+3. Refresh the browser. The `?document=<uuid>` query restores the selected image and its annotations. Back and Forward work between documents.
+4. **Delete** removes the matching annotation and its marker after confirmation from the API. It does not delete the image.
+5. If a save fails, the draft stays in the current tab, including when switching documents. Refreshing clears unsaved drafts. After an ambiguous network failure check for an existing save before retrying.
+
+The client aborts obsolete reads, isolates drafts by document UUID, and waits for a pending write before reading that document again. Canvas coordinates are fractions of the displayed image dimensions. The canvas backing resolution follows device pixel ratio. Image downloads use CORS and a temporary blob URL revoked after decode. A 401 or 403 triggers one new signature. A second denial requires a manual retry.
+
+## Testing
+
+Leave the Compose services running. **Stop the Vite dev server first** because Playwright starts a separate Vite instance on the allowed origin `http://127.0.0.1:5173`. It fails if the port is occupied. The API tests and browser tests use disposable PostgreSQL databases and private buckets. The test account must be allowed to create and drop these resources.
+
+```powershell
+cd C:\Project_2
+.\backend\.venv\Scripts\python.exe -m pytest -q
+.\backend\.venv\Scripts\python.exe -m pytest -q backend\tests\test_cleanup.py
+cd frontend
+npm.cmd test
+npm.cmd run build
+npm.cmd run test:e2e
+```
+
+Playwright uses installed Microsoft Edge by default. To use the bundled Chromium browser instead, run `npx.cmd playwright install chromium`, then set `$env:PW_CHANNEL = 'chromium'` before running the browser tests. The worker starts `scripts/browser_server.py`, which migrates a new database, configures CORS in its own bucket, and launches Uvicorn on a free loopback port. One test restarts the actual backend process. The test server uses three-second signed URLs to exercise real expiration. Normal teardown removes only resources created by that run. A forcibly interrupted test may leave resources named `review_test_<uuid>` or `review-test-<uuid>`. Inspect ownership before removing anything.
+
+## Offline upload recovery
+
+Start with inspection. Either command below is read-only and can run while the API is online.
+
+```powershell
+cd C:\Project_2\backend
+.\.venv\Scripts\python.exe cleanup_uploads.py
+.\.venv\Scripts\python.exe cleanup_uploads.py --dry-run
+```
+
+**Before applying any changes, stop all API instances, reload workers and browser tests.** Keep PostgreSQL and SeaweedFS running. Confirm the database and bucket are the intended pair and review the dry run. Do not run another copy of the app or modify storage manually during maintenance. For a deliberate offline repair only, run the following in the backend directory.
+
+```powershell
+.\.venv\Scripts\python.exe cleanup_uploads.py --apply
+.\.venv\Scripts\python.exe cleanup_uploads.py --dry-run
+```
+
+The API holds a shared OS lock throughout its lifetime and during each upload. Apply requires an exclusive lock on the same project file, `.review.lock`. A competing process, a lock failure or a conflicting database writer stops apply. Do not delete the lock file. Its existence alone does not mean a process holds it. Coordination assumes a single local checkout and cooperating processes. It does not cover older servers or external storage writers. During offline repair, PostgreSQL table locks prevent concurrent changes to document and annotation references.
+
+The grace period defaults to one hour (`UPLOAD_GRACE_SECONDS=3600`). New objects carry a digest of their bytes and an ownership marker scoped to the PostgreSQL cluster identifier, database OID, bucket and exact key. The configured local role can read `pg_control_system()`. These markers detect mismatches. Storage administrators are trusted. A database rebuild or restore can change the identity. Previous unmarked objects remain readable and are excluded from automatic object deletion.
+
+| Finding | Action during apply |
+| --- | --- |
+| `promote` | Mark a stale pending upload ready only if ownership, content digest, type, dimensions and byte count match. |
+| `remove-pending` | Remove a stale pending row with no annotations when listing and repeated object checks confirm absence. |
+| `remove-orphan` | Remove an old verified application object only if neither its UUID nor its key has a database reference. Recheck ownership and use a conditional ETag delete. |
+| `protected`, `recent` | Leave recent records, recent objects and annotated pending documents untouched. |
+| `unrecognized`, `uncertain` | Leave unknown keys, unmarked objects and mismatched data for manual inspection. |
+| `missing-ready` | Preserve the ready row and stop apply. Verify the bucket and restore the missing image from a backup. |
+
+Ready documents are never cleanup targets. S3 and PostgreSQL cannot commit atomically. If a connection fails after a delete or commit, assume the outcome may be partial. Reconnect, run a fresh dry run and review it. Never infer permission to delete from a timeout. If an API upload returned 503, check the document list first.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Connection refused | Start Docker Desktop, run `docker compose ps -a` and `docker compose up -d --wait`, then check API health. |
+| Blank image or repeated download errors | Use port 5173, inspect `http://127.0.0.1:8333/readyz` and verify bucket CORS with the setup commands. A private unsigned object URL returns 403. Check system time if new signatures expire immediately. |
+| API address changed | Set `$env:VITE_API_URL` to the loopback API origin without a trailing slash before starting Vite. Never put credentials in a Vite variable. |
+| Upload rejected | Check file extension, actual bytes, declared type, 10 MiB default file limit and 25 megapixel default. Animated images and PDFs are unsupported. |
+| Missing table or identity permission | Run `alembic current` and `alembic upgrade head` in the backend virtual environment. Verify the configured local database role can read the cluster identifier. |
+| Maintenance refused | Stop all Uvicorn workers and other cleanup commands, check folder permissions, and install the updated backend requirements including the Windows lock dependency. Do not bypass the lock. |
+| Browser tests fail to start | Free port 5173, confirm Edge or Chromium is installed, and verify Docker health and the backend virtual environment. |
+
 ## Phase 2.1 local infrastructure
 
-Compose runs PostgreSQL and SeaweedFS independently of the app. The Phase 1 viewer still keeps files and annotations in browser memory. Phase 2.2 adds the database schema.
+Compose starts the local storage services. The backend connects using the root `.env` file.
 
 | Service | Local address | Named volume | Contents |
 | --- | --- | --- | --- |
@@ -21,7 +123,7 @@ docker ps -a
 docker volume ls
 Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -in 15432,8333 }
 if (!(Test-Path backend\.venv)) { python -m venv backend\.venv }
-.\backend\.venv\Scripts\python.exe -m pip install -r scripts\requirements.txt
+.\backend\.venv\Scripts\python.exe -m pip install -r scripts\requirements.txt -r backend\requirements-dev.txt
 if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
@@ -35,6 +137,8 @@ docker compose up -d --wait
 ```
 
 SeaweedFS creates the private `review-documents` bucket at startup. The setup command adds bucket CORS for GET and HEAD from `http://localhost:5173` and `http://127.0.0.1:5173`. It refuses to overwrite different rules. CORS controls browser behavior. S3 credentials and signed requests control data access. The check uses a new random key under `_checks/`, compares bytes, verifies anonymous and incorrect-secret denials, tests presigned URLs including expiry, then deletes only its own object.
+
+Return to [Run on Windows](#run-on-windows) to install frontend dependencies and launch the app.
 
 ### Inspect and restart
 
@@ -64,10 +168,6 @@ $key = Read-Host 'Test object key'
 Optionally, while no app is using these services, run `docker compose up -d --force-recreate --wait postgres seaweedfs` in the second terminal to repeat the object persistence check. After both services are healthy, press Enter in the first terminal. The check compares the bytes again and removes its object. Let it finish to avoid leaving a test object behind.
 
 Use `docker compose stop` and `docker compose up -d --wait` for normal shutdown and startup. Do not use `down -v` to restart. It deletes the project volumes. Persistent volumes are not backups.
-
-### Future upload maintenance
-
-Before any destructive manual upload cleanup, stop every backend instance and keep it stopped until cleanup completes. The future cleanup command must refuse destructive mode if it cannot verify that uploads are stopped. A grace period alone cannot protect an active upload. No cleanup command is implemented in Phase 2.1.
 
 ## Phase 2.2 PostgreSQL schema
 
@@ -105,7 +205,7 @@ The tests require a PostgreSQL role with permission to create databases. They cr
 
 ## Phase 2.3 document API
 
-The API accepts uploads from Swagger UI or an HTTP client. The unchanged Phase 1 React viewer still works entirely in browser memory. This is a local prototype without user authentication. Anyone with access to FastAPI can list documents and request a signed URL. Keep the app on loopback.
+The API accepts uploads from Swagger UI or an HTTP client. This is a local prototype without user authentication. Anyone with access to FastAPI can list documents and request a signed URL. Keep the app on loopback.
 
 ### Manual upload and inspection
 
@@ -141,7 +241,7 @@ $key = Read-Host 'Object key from PostgreSQL'
 - Pillow identifies, verifies and decodes image bytes. Filenames must be printable, contain no path separators and match the image format. A declared image type must agree with the bytes. An absent type or `application/octet-stream` is allowed. Empty or corrupt files return 400, unsupported or mismatched types 415, and a missing file 422. Pixel dimensions account for EXIF rotation. Stored bytes are unchanged.
 - The API commits a pending row, uploads to `documents/<uuid>/original.<ext>` without an open database transaction, then commits ready status. A conditional PUT prevents overwrites. The same filename can be uploaded multiple times.
 - A definite PUT rejection removes the pending row. A timeout can mean the object was written, so the row stays hidden for later reconciliation. If promotion fails, the API checks the original ID and key in a fresh transaction with a row lock. A confirmed ready row is returned. Only a confirmed pending upload owned by this request can be compensated. Failure to confirm state leaves storage untouched. Failed object deletion keeps the pending row.
-- Infrastructure errors return 503. After an uncertain result, check the list before retrying to avoid duplicate uploads. There is no general cleanup command or document deletion endpoint in this phase.
+- Infrastructure errors return 503. After an uncertain result, check the list before retrying to avoid duplicate uploads. See offline upload recovery for incomplete uploads. Document deletion is outside the current scope.
 
 ### Integration tests
 
@@ -149,7 +249,7 @@ Run `.\backend\.venv\Scripts\python.exe -m pytest -q` from the project root with
 
 ## Phase 2.4 annotation persistence
 
-Annotations saved through FastAPI persist in PostgreSQL. The React viewer still uses its own in-memory annotations. Use the backend startup commands in Phase 2.3 and open [Swagger UI](http://127.0.0.1:8000/docs).
+Annotations saved through FastAPI persist in PostgreSQL. Use the backend startup commands in Phase 2.3 and open [Swagger UI](http://127.0.0.1:8000/docs).
 
 1. Execute **GET /documents** and copy a document UUID. If the list is empty, use **POST /documents** to upload a supported image first. A manual upload creates a persistent document.
 2. Under **Annotations**, expand **POST /documents/{document_id}/annotations**. Click **Try it out**, paste the UUID into `document_id`, and execute the example below. Copy the annotation `id` from the 201 response.
@@ -173,34 +273,3 @@ Use normalized coordinates measured from the top left. The origin must be in [0,
 Pending and unknown documents return 404. The API scopes deletes by both UUIDs. This protects against mixing up documents, but the local prototype still has no user authentication or access control.
 
 Run the annotation tests from the project root with `.\backend\.venv\Scripts\python.exe -m pytest -q backend/tests/test_annotations.py`. They use only a temporary PostgreSQL database with synthetic document metadata.
-
-## Phase 1 application
-
-Tested with Node.js 26.15 and Python 3.15 on Windows. Run these commands in separate PowerShell terminals.
-
-### Frontend
-
-```powershell
-cd C:\Project_2\frontend
-npm.cmd ci
-npm.cmd test
-npm.cmd run build
-npm.cmd run dev
-```
-
-Open the URL printed by Vite. Select an image and drag in any direction. Both sides must span at least six CSS pixels inside the image. Enter a comment and choose Save or Cancel. Use Delete beside a numbered comment to remove its rectangle.
-
-The canvas fills the image area without letterboxing. Pointer positions relative to its displayed bounds are clamped to 0–1, so multiplying by the original width and height recovers image coordinates. The drawing transform scales CSS pixels to the backing resolution. Tests use Node's built-in TypeScript support.
-
-Opening another image or refreshing clears the session. Files and comments stay in browser memory. Use static images. No PDF support or persistence.
-
-### Backend
-
-```powershell
-cd C:\Project_2\backend
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m uvicorn main:app --reload
-```
-
-Open http://127.0.0.1:8000/health to check for `{"status":"ok"}`. The frontend runs independently. Stop each server with Ctrl+C.

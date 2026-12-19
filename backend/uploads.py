@@ -15,6 +15,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 import storage
 from config import settings
+from database import database_identity
 from models import Document
 from schemas import DocumentOut
 
@@ -122,10 +123,11 @@ def save_upload(db: Session, file: UploadFile) -> DocumentOut:
     # would silently start another transaction during the S3 request.
     result = DocumentOut.model_validate(doc)
     key = doc.object_key
+    owner = storage.owner_tag(database_identity(db), key)
     db.commit()
 
     try:
-        storage.put_image(key, data, result.content_type)
+        etag = storage.put_image(key, data, result.content_type, owner)
     except storage.STORAGE_ERRORS as exc:
         # No automatic PUT retries. A definite refusal cannot have stored our
         # bytes. A timeout or server error may have succeeded, so keep the key.
@@ -153,10 +155,9 @@ def save_upload(db: Session, file: UploadFile) -> DocumentOut:
             )
         if status == "ready":
             return result
-        if status == "pending":
+        if status == "pending" and storage.delete_image(key, etag, owner):
             # Only this request can promote its pending row. If deletion fails
             # the row stays pending for offline reconciliation.
-            storage.delete_image(key)
             remove_pending(db, result)
         raise
     return result

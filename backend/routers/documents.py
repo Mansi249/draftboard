@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 import storage
 from config import settings
 from database import get_db
+from maintenance import guard
 from models import Document
 from schemas import DocumentOut, ImageURL
 from uploads import save_upload
@@ -26,7 +27,9 @@ async def single_image(request: Request, file: UploadFile) -> UploadFile:
 
 @router.post("", status_code=201)
 def upload_document(db: Database, file: Annotated[UploadFile, Depends(single_image)]) -> DocumentOut:
-    return save_upload(db, file)
+    # Also guard each write for ASGI servers running without lifespan events.
+    with guard():
+        return save_upload(db, file)
 
 
 @router.get("", response_model=list[DocumentOut])
