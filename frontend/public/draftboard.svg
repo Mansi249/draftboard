@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" role="img" aria-labelledby="title">
+  <title id="title">DraftBoard</title>
+  <path fill="#520F16" d="M8 2h15l9 9v21a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4Z"/>
+  <path fill="#95AAAD" d="M23 2v6a3 3 0 0 0 3 3h6Z"/>
+  <path stroke="#F8F6F4" stroke-width="2.5" stroke-linecap="round" d="M10 10h7m-7 6h10m-10 6h3"/>
+  <path fill="#DCE8ED" stroke="#520F16" stroke-width="2" stroke-linejoin="round"
+        d="M21 17h13a4 4 0 0 1 4 4v9a4 4 0 0 1-4 4h-8l-6 4v-4a4 4 0 0 1-3-4v-9a4 4 0 0 1 4-4Z"/>
+  <path fill="none" stroke="#701D2A" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="m23 26 3 3 6-7"/>
+</svg>

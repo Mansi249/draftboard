@@ -1,3 +1,5 @@
+# Expose only loopback ports for the host API and browser. Containers use service names and internal ports.
+
 name: project2-review
 
 services:
@@ -18,11 +20,58 @@ services:
       timeout: 3s
       retries: 12
 
+  # Redis has no disk persistence here. A restart ends sessions and may lose queued jobs.
+  # PostgreSQL retains the thumbnail state needed to requeue unfinished work.
+  redis:
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    user: redis
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-16379}:6379"
+    # Feed configuration through stdin to keep the password out of process arguments.
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        case "$$REDIS_PASSWORD" in *[!a-fA-F0-9]*) echo "Use a hexadecimal Redis password"; exit 1;; esac
+        exec redis-server - <<EOF
+        requirepass $$REDIS_PASSWORD
+        save ""
+        appendonly no
+        EOF
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # Override host connection settings inside the Compose network. Health checks gate startup only.
+  # The worker still needs bounded retries for failures after startup.
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.worker
+    env_file: .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      S3_HOST: seaweedfs
+      S3_PORT: "8333"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      seaweedfs: { condition: service_healthy }
+    mem_limit: 768m
+
   seaweedfs:
     image: chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
     command:
       - mini
       - -dir=/data
+      # Browser CORS and object authorization are separate. Cross-origin reads still need a valid signature.
       - -s3.allowedOrigins=http://localhost:5173,http://127.0.0.1:5173
       - -s3.autoCreateBucket=false
       - -admin.allowInsecureBind=false
@@ -43,6 +92,7 @@ services:
       retries: 18
     stop_grace_period: 30s
 
+# Named volumes keep metadata and private files across container recreation.
 volumes:
   postgres_data:
   seaweedfs_data:

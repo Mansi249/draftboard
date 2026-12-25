@@ -1,8 +1,12 @@
+"""Exercise offline recovery against disposable state, including cases where cleanup must refuse to act."""
+
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from uuid import uuid4
 
+import pymupdf
 import pytest
+from fastapi import UploadFile
 from botocore.exceptions import ReadTimeoutError
 from PIL import Image
 from sqlalchemy import delete, select
@@ -15,6 +19,7 @@ import maintenance
 import storage
 from config import settings
 from models import Document
+from uploads import validate_upload
 
 
 @pytest.fixture(scope="module")
@@ -67,6 +72,14 @@ def seed(session, state="pending", *, stored=True, owner=None):
     return uid, key
 
 
+def test_pending_inspection_queries(session, aged, selects):
+    for _ in range(12):
+        seed(session, stored=False)
+    selects.clear()
+    assert len(cleanup.reconcile()) == 12
+    assert len(selects) == 2  # database identity and pending references
+
+
 def test_default_inspection_and_idempotent_recovery(session, aged):
     ready, ready_key = seed(session, "ready")
     pending, pending_key = seed(session)
@@ -85,6 +98,30 @@ def test_default_inspection_and_idempotent_recovery(session, aged):
     assert session.get(Document, empty) is None
     assert cleanup.head(orphan) is None
     assert cleanup.head(ready_key) and cleanup.head(pending_key)
+
+
+def test_pdf_promotion_checks_pages_and_protects_previews(session, aged, bucket):
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        pdf.new_page()
+        doc, data = validate_upload(UploadFile(BytesIO(pdf.tobytes()), filename="proof.pdf"))
+    identity = database.database_identity(session)
+    owner = storage.owner_tag(identity, doc.object_key)
+    storage.put_image(doc.object_key, data, doc.content_type, owner)
+    doc.page_count = 1
+    session.add(doc)
+    doc_id = doc.id
+    session.commit()
+    assert cleanup.reconcile(apply=True)[0].action == "uncertain"
+    doc.page_count = 2
+    session.commit()
+    assert cleanup.reconcile(apply=True)[0].action == "promote"
+    assert session.get(Document, doc_id).status == "ready"
+    session.close()
+    key = f"thumbnails/{doc_id}.png"
+    storage.put_image(key, b"private preview", "image/png", storage.owner_tag(identity, key))
+    assert cleanup.reconcile(apply=True) == []
+    assert cleanup.head(key)
 
 
 def test_grace_period(session):
@@ -256,7 +293,7 @@ def test_conditional_delete_rejects_last_second_change(session, aged, bucket, mo
         assert exc.value.response["Error"]["Code"] == "PreconditionFailed"
     assert cleanup.head(key)["ContentLength"] == len(b"new content")
 
-def test_interrupted_real_upload_can_be_completed(session, aged, monkeypatch):
+def test_interrupted_real_upload_can_be_completed(owner, session, aged, monkeypatch):
     from fastapi import UploadFile
     from uploads import save_upload
 
@@ -271,7 +308,7 @@ def test_interrupted_real_upload_can_be_completed(session, aged, monkeypatch):
     data.seek(0)
     monkeypatch.setattr(storage, "put_image", lost_response)
     with pytest.raises(ReadTimeoutError):
-        save_upload(session, UploadFile(data, filename="interrupted.png"))
+        save_upload(session, UploadFile(data, filename="interrupted.png"), owner[0])
     session.close()
     assert [item.action for item in cleanup.reconcile(apply=True)] == ["promote"]
     doc = session.scalars(select(Document)).one()

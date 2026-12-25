@@ -18,8 +18,8 @@ import database
 import storage
 from config import settings
 from maintenance import MaintenanceBusy, guard
-from models import Document
-from uploads import validate_image
+from models import Document, DocumentSeries, Grant, User
+from uploads import validate_upload
 
 
 class UnsafeState(RuntimeError):
@@ -37,7 +37,7 @@ class Finding:
 def key_id(key: str) -> UUID | None:
     parts = key.split("/")
     if len(parts) != 3 or parts[0] != "documents" or parts[2] not in (
-        "original.png", "original.jpg", "original.webp"
+        "original.png", "original.jpg", "original.webp", "original.pdf"
     ):
         return None
     try:
@@ -57,6 +57,7 @@ def head(key):
 
 
 def verified_bytes(key, info, identity):
+    """Require matching ownership, length and digest before trusting a storage-only observation."""
     metadata = info["Metadata"]
     if (metadata.get("review-owner") != storage.owner_tag(identity, key)
             or not 0 < info["ContentLength"] <= settings.max_upload_bytes):
@@ -75,22 +76,32 @@ def matches(doc, info, data):
     if info["ContentType"] != doc.content_type or len(data) != doc.size_bytes:
         return False
     try:
-        image, _ = validate_image(UploadFile(BytesIO(data), filename=doc.original_filename))
+        image, _ = validate_upload(UploadFile(BytesIO(data), filename=doc.original_filename))
     except HTTPException:
         return False
-    return (image.width, image.height, image.content_type) == (doc.width, doc.height, doc.content_type)
+    return (image.width, image.height, image.content_type, image.page_count) == (
+        doc.width, doc.height, doc.content_type, doc.page_count
+    )
 
 
 def inspect_uploads(db, identity, cutoff):
+    """Compare both inventories so missing files and unreferenced objects are visible together."""
     s3 = storage.s3_client()
-    rows = db.scalars(select(Document)).all()
-    by_key = {doc.object_key: doc for doc in rows}
-    by_id = {doc.id for doc in rows}
+    # Recheck revision rights without a separate query for every pending row.
+    editor = select(Grant.series_id).join(User).where(
+        Grant.series_id == Document.series_id, Grant.user_id == Document.uploaded_by,
+        Grant.role == "editor", User.email_verified
+    ).exists()
+    revoked = (Document.uploaded_by.is_not(None) & (Document.version_number > 1)
+               & ~Document.series.has(DocumentSeries.owner_id == Document.uploaded_by) & ~editor)
+    rows = db.execute(select(Document, Document.annotations.any() | revoked))
+    by_key = {doc.object_key: (doc, protected) for doc, protected in rows}
+    by_id = {doc.id for doc, _ in by_key.values()}
     pages = s3.get_paginator("list_objects_v2").paginate(Bucket=settings.s3_bucket, Prefix="documents/")
     objects = {obj["Key"] for page in pages for obj in page.get("Contents", [])}
     # All service reads must succeed before any changes are started.
     for key in sorted(objects | by_key.keys()):
-        doc = by_key.get(key)
+        doc, protected = by_key.get(key, (None, False))
         identifier = key_id(key)
         if doc and doc.status == "ready":
             if key not in objects:
@@ -99,7 +110,7 @@ def inspect_uploads(db, identity, cutoff):
         if not identifier or (doc and doc.id != identifier) or (not doc and identifier in by_id):
             yield Finding("unrecognized", key, doc.id if doc else None)
             continue
-        if doc and (doc.status != "pending" or doc.created_at >= cutoff or doc.annotations):
+        if doc and (doc.status != "pending" or doc.created_at >= cutoff or protected):
             yield Finding("protected", key, identifier)
             continue
 
@@ -119,6 +130,7 @@ def inspect_uploads(db, identity, cutoff):
 
 
 def apply_finding(db, finding, identity, cutoff):
+    """Recheck each proposed action against current state before changing either store."""
     key = finding.key
     if finding.action == "remove-orphan":
         # Recheck both references just before the conditional delete. A failure
@@ -142,6 +154,8 @@ def apply_finding(db, finding, identity, cutoff):
                 raise UnsafeState("Pending object changed")
             doc.status = "ready"
         elif info is None:
+            if doc.version_number == 1:
+                db.delete(doc.series)
             db.delete(doc)
         else:
             raise UnsafeState("Pending object appeared during inspection")
@@ -152,16 +166,19 @@ def stale_before():
 
 
 def reconcile(*, apply=False):
+    """Use exclusive maintenance access for writes. Dry runs are advisory snapshots."""
     lock = guard(exclusive=True) if apply else nullcontext()
     with lock, Session(database.engine) as db, db.begin():
         if apply:
             # Offline only. Freeze references and reject competing database writers.
-            db.execute(text("LOCK TABLE documents, annotations IN SHARE ROW EXCLUSIVE MODE NOWAIT"))
+            db.execute(text("LOCK TABLE documents, annotations, document_grants, document_series "
+                            "IN SHARE ROW EXCLUSIVE MODE NOWAIT"))
         identity = database.database_identity(db)
         cutoff = stale_before()
         findings = list(inspect_uploads(db, identity, cutoff))
         storage.s3_client().head_bucket(Bucket=settings.s3_bucket)
         if apply:
+            # Missing ready data can indicate a wrong bucket. Stop the entire run before destructive work.
             if any(item.action == "missing-ready" for item in findings):
                 raise UnsafeState("Missing ready object. Check database and bucket pairing")
             for item in findings:

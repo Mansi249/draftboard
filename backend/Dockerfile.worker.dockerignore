@@ -1,0 +1,7 @@
+*
+!requirements.txt
+!config.py
+!database.py
+!models.py
+!storage.py
+!thumbnails.py

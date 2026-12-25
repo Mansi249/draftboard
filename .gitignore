@@ -8,5 +8,16 @@ __pycache__/
 test-results/
 playwright-report/
 .review.lock
+# Personal interview notes stay local.
+/docs/INTERVIEW_GUIDE.md
 .env*
 !.env.example
+# Keep local database and object-store backups out of the repository.
+*.dump
+*.tar.gz
+*.pem
+*.key
+*.pfx
+*.sql.gz
+.DS_Store
+Thumbs.db

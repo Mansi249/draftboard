@@ -1,11 +1,13 @@
 """A local, nonblocking reader/writer lock shared by the API and cleanup CLI."""
 
 from contextlib import contextmanager
+import os
 from pathlib import Path
 
 import portalocker
 
-LOCK_FILE = Path(__file__).resolve().parents[1] / ".review.lock"
+# All containerized API and maintenance processes mount the same lock volume.
+LOCK_FILE = Path(os.getenv("REVIEW_LOCK_FILE", Path(__file__).resolve().parents[1] / ".review.lock"))
 
 
 class MaintenanceBusy(RuntimeError):
@@ -14,6 +16,7 @@ class MaintenanceBusy(RuntimeError):
 
 @contextmanager
 def guard(*, exclusive=False):
+    """Refuse conflicting local operations immediately. Every participant must share this lock file."""
     mode = portalocker.LOCK_EX if exclusive else portalocker.LOCK_SH
     lock = portalocker.Lock(LOCK_FILE, mode="a+b", timeout=0, flags=mode | portalocker.LOCK_NB)
     try:

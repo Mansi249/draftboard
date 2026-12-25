@@ -1,56 +1,101 @@
+/** Shared review palette and layout for the library, scrollable viewer and discussion panels. */
+
 * { box-sizing: border-box }
 :root {
   font: 15px/1.5 "Segoe UI", system-ui, sans-serif;
-  color: #183a30;
-  background: #f5f3ee;
-  --pine: #174437;
-  --bark: #864824;
-  --line: #e2ded3;
+  --wine: #520F16;
+  --blue: #95AAAD;
+  --powder: #DCE8ED;
+  --burgundy: #701D2A;
+  --ivory: #F8F6F4;
+  --ink: #252225;
+  --paper: #fff;
+  --muted: color-mix(in srgb, var(--ink) 65%, var(--blue));
+  --line: color-mix(in srgb, var(--powder) 75%, var(--blue));
+  color: var(--ink);
+  background: var(--ivory);
 }
-header, main, .banner { max-width: 1680px; margin: auto; padding: 0 clamp(16px, 3vw, 52px) }
+header, main, .banner { max-width: 1680px; margin: auto; padding: 0 clamp(10px, 1.4vw, 24px) }
 header, h1, h2, footer { display: flex; align-items: center; gap: 10px }
 header, footer { justify-content: space-between }
-header { padding-block: 23px }
+header { padding-block: 12px }
 h1, h2, p, ol { margin: 0 }
 h1 { font-size: 23px; letter-spacing: -.7px }
-svg { stroke: currentColor; fill: #f5f3ee; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round }
-h1 svg { width: 34px; color: var(--pine) }
-h1 svg path { stroke: var(--bark) }
+svg { stroke: currentColor; fill: var(--ivory); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round }
+.tagline { margin: 6px 0 16px; font-size: 14px; color: var(--wine) }
 h2 { font-size: 16px; margin-bottom: 16px; overflow-wrap: anywhere }
-.count { border-radius: 20px; padding: 1px 8px; color: #685343; background: #f0eae0; font-size: 13px }
-p, footer { color: #647068; font-size: 14px }
-button { background: var(--pine); color: white; font: inherit; font-weight: 600; border: 0; padding: 10px 16px; border-radius: 8px; cursor: pointer }
+.count { border-radius: 20px; padding: 1px 8px; color: var(--wine); background: var(--powder); font-size: 13px }
+p, footer { color: var(--muted); font-size: 14px }
+button { background: var(--wine); color: var(--paper); font: inherit; font-weight: 600; border: 0; padding: 10px 16px; border-radius: 8px; cursor: pointer }
 button:disabled { opacity: .6; cursor: default }
 button:hover:enabled { filter: brightness(1.13) }
-:focus-visible { outline: 3px solid #c07940; outline-offset: 2px }
-.plain { background: transparent; color: var(--bark); padding: 6px 8px }
+:focus-visible { outline: 3px solid var(--burgundy); outline-offset: 2px }
+.plain { background: transparent; color: var(--burgundy); padding: 6px 8px }
 .plain:hover:enabled { text-decoration: underline }
-main { display: grid; grid-template-columns: clamp(200px, 18vw, 290px) minmax(0,1fr) clamp(240px, 21vw, 330px); gap: 16px; padding-bottom: 24px }
-nav, section, aside { min-width: 0; background: #fffefa; padding: 20px; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 3px 10px #40302005 }
+main { display: grid; grid-template-columns: clamp(200px, 18vw, 290px) minmax(0,1fr) clamp(240px, 21vw, 330px); gap: 10px; padding-bottom: 12px }
+nav, section, aside { min-width: 0; background: var(--paper); padding: 13px; border: 1px solid var(--line); border-radius: 14px }
 nav, aside { max-height: calc(100vh - 116px); overflow: auto }
 nav { padding-inline: 12px }
 nav h2, nav p { padding-inline: 8px }
 .document { width: 100%; text-align: left; padding: 12px; display: grid; gap: 3px; color: inherit; background: transparent; margin-bottom: 5px }
 .document b { overflow-wrap: anywhere; font-weight: 600 }
+.document img { width: 100%; height: 82px; object-fit: contain; background: var(--ivory); border-radius: 4px; margin-bottom: 4px }
+.tools.pages { justify-content: center; gap: 10px }
+.pages select { font: inherit; padding: 5px; color: var(--wine); background: var(--paper); border: 1px solid var(--blue); border-radius: 5px }
 .document small { opacity: .82; font-weight: 400 }
-.document:hover:enabled { background-color: #e0d8c7 }
-.document[aria-current] { color: #fffefa; background: linear-gradient(115deg,#123f34,#305c46); box-shadow: inset 4px 0 #ca9265 }
+.document:hover:enabled { background-color: var(--powder) }
+.document[aria-current] { color: var(--paper); background: linear-gradient(115deg,var(--wine),var(--burgundy)); box-shadow: inset 4px 0 var(--blue) }
 .welcome, .stage { display: grid; place-items: center; text-align: center }
 .welcome { grid-column: span 2; min-height: 70vh; align-content: center }
-.welcome svg { width: 88px; margin-bottom: 18px; color: var(--bark); fill: #f3e9da }
-.welcome svg rect + rect { fill: #fffefa; stroke: var(--pine) }
+.welcome svg { width: 88px; margin-bottom: 18px; color: var(--burgundy); fill: var(--powder) }
+.welcome svg rect + rect { fill: var(--paper); stroke: var(--wine) }
 .welcome h2 { font-size: 21px; margin-bottom: 6px }
-.stage { grid-template-columns: minmax(0,1fr); min-height: 61vh; border-radius: 7px; background: radial-gradient(#d9d8ce .9px, transparent 1px) 0 0 / 14px 14px, #eeeee7 }
-canvas { display: block; touch-action: none; background: white; box-shadow: 0 2px 12px #20342d14 }
+.stage { grid-template-columns: minmax(0,1fr); min-height: 40vh; border-radius: 7px; background: color-mix(in srgb, var(--powder) 55%, var(--ivory)) }
+/* Joining and leaving must never shift the drawing surface under a pointer. */
+.reviewers { display: flex; gap: 14px; height: 28px; overflow-x: auto; white-space: nowrap; scrollbar-width: thin; margin: -6px 0 4px; font-size: 12px; font-weight: 600 }
+.reviewers span::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: currentColor; margin-right: 5px }
+.image-frame { position: relative; min-width: 0 }
+.remote-cursor { position: absolute; pointer-events: none; z-index: 1 }
+.remote-cursor svg { position: absolute; left: -1px; top: -1px; width: 18px; height: 21px; fill: currentColor; stroke: var(--paper); stroke-width: 1.5 }
+.remote-cursor span { position: absolute; white-space: nowrap; font-size: 11px; font-weight: 600; padding: 2px 6px; border: 1px solid var(--paper); border-radius: 5px; color: var(--paper) }
+canvas { display: block; touch-action: none; background: var(--paper); box-shadow: 0 2px 12px rgb(0 0 0 / 9%) }
 footer { margin-top: 14px; flex-wrap: wrap; font-size: 13px }
-[role=alert] { color: #963922; margin-bottom: 12px }
+[role=alert] { color: var(--burgundy); margin-bottom: 12px }
 form { margin-bottom: 18px; font-weight: 600 }
-textarea { display: block; width: 100%; margin: 8px 0; font: inherit; font-weight: 400; border: 1px solid #bdbbaa; border-radius: 6px; padding: 8px; resize: vertical }
+textarea { display: block; width: 100%; margin: 8px 0; font: inherit; font-weight: 400; border: 1px solid var(--blue); border-radius: 6px; padding: 8px; resize: vertical }
+.tools, .tools div { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; font-size: 13px }
+.tools { justify-content: space-between; gap: 8px; margin-bottom: 12px }
+.tools span { text-align: center; min-width: 42px; font-variant-numeric: tabular-nums }
+.tools button { padding: 6px 10px; color: var(--wine); background: var(--ivory); border: 1px solid var(--line); border-radius: 6px }
+.tools button:hover:enabled { background: var(--powder); filter: none }
+.tools button[aria-pressed=true], .tools button[aria-pressed=true]:hover { background: var(--wine); color: var(--ivory) }
+.tools div:last-child button:last-child { background: var(--burgundy); color: var(--paper) }
+.tools div:last-child button:last-child:hover { background: var(--wine) }
+p[aria-live]:not(:empty) { font-size: 13px; margin-block: 6px; color: var(--burgundy) }
+header p { margin-left: auto }
+.connection { margin-left: auto; flex-shrink: 0; font-size: 12px; font-weight: 500; color: var(--muted) }
+.connection::before { content: ""; display: inline-block; background: var(--blue); width: 7px; height: 7px; border-radius: 50%; margin-right: 6px }
+.connection[data-live=true]::before { background: var(--burgundy); box-shadow: 0 0 0 3px var(--powder) }
 ol { padding: 0 }
 li { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 4px 10px; align-items: start; border-top: 1px solid var(--line); padding: 14px 0 }
 li div { overflow-wrap: anywhere; white-space: pre-wrap }
-li span { background: var(--bark); color: white; text-align: center; min-width: 24px; border-radius: 4px }
+li span { background: var(--burgundy); color: var(--paper); text-align: center; min-width: 24px; border-radius: 4px }
 li button { grid-column: 2; justify-self: start; margin-left: -8px; font-size: 13px }
+main { --viewer-height: max(44vh, calc(100dvh - 280px)); align-items: start }
+main:fullscreen { max-width: none; overflow: auto; background: var(--ivory); padding: 10px; align-content: start; --viewer-height: calc(100dvh - 220px) }
+.workspace-tools { grid-column: 1/-1; display: flex; justify-content: space-between; gap: 4px }
+.workspace-tools button { padding: 5px 10px; font-size: 13px; background: var(--powder); color: var(--wine) }
+.workspace-tools button[aria-pressed=true] { background: var(--wine); color: var(--ivory) }
+main[data-library=false] nav, main[data-comments=false] aside { display: none }
+main[data-comments=false] .viewer { grid-column-end: -1 }
+@media (min-width: 961px) {
+  main[data-library=false] .viewer { grid-column-start: 1; grid-column-end: 3 }
+  main[data-library=true][data-comments=false] .viewer { grid-column: 2/-1 }
+}
+@media (min-width: 681px) and (max-width: 960px) {
+  main[data-comments=false] .viewer { grid-column: 1/-1 }
+}
+main[data-comments=false][data-library=false] .viewer { grid-column: 1/-1 }
 @media (max-width: 960px) {
   main { grid-template-columns: minmax(0,1fr) 260px }
   nav { grid-column: 1/-1; max-height: 200px }
@@ -63,3 +108,45 @@ li button { grid-column: 2; justify-self: start; margin-left: -8px; font-size: 1
   h1 { font-size: 18px }
   header button { font-size: 14px; padding: 10px }
 }
+
+.pdf-viewer { display: flex; flex-direction: column; height: calc(100dvh - 134px); min-height: 360px }
+main:fullscreen .pdf-viewer { height: calc(100dvh - 66px) }
+.pdf-viewer h2 { margin-bottom: 7px }
+.pdf-viewer .reviewers { margin-top: 0 }
+.pdf-notes { display: contents }
+.reader-tools > div:last-child { width: min(100%, 265px); min-height: 34px; position: relative }
+.reader-tools small { position: absolute; top: 100%; z-index: 1; background: var(--paper); padding: 3px }
+.reader-tools select { color: var(--wine); border: 1px solid var(--blue); background: var(--paper); padding: 4px }
+.pdf-scroll { overflow: auto; overflow-anchor: none; scrollbar-gutter: stable; overscroll-behavior: contain; flex: 1; background: var(--powder); border-radius: 6px }
+.pdf-scroll .stage { min-height: 0; height: 100% }
+.pdf-scroll[data-pan=true] canvas { cursor: grab !important; touch-action: none }
+.pdf-region { width: 100%; height: 100%; overflow: hidden; background: var(--paper) }
+.pdf-region canvas { touch-action: pan-y pan-x }
+@media (max-width: 960px) {
+  .pdf-viewer { height: 75dvh }
+}
+
+.workspace-tools { align-items: center; flex-wrap: wrap; font-size: 13px; color: var(--wine) }
+.versions { margin: 0 0 10px; padding: 8px; background: var(--ivory); border-radius: 8px; font-size: 13px }
+.versions select, aside select { display: block; width: 100%; margin-block: 5px; font: inherit; color: var(--wine); background: var(--paper); border: 1px solid var(--blue); border-radius: 5px; padding: 5px }
+li .thread { grid-column: 2; white-space: normal }
+.thread button { margin: 0; padding: 5px 7px }
+.thread small { color: var(--muted); font-size: 12px }
+.thread summary { cursor: pointer; color: var(--wine); font-size: 13px; font-weight: 600 }
+.thread article { border-left: 2px solid var(--blue); padding-left: 8px; margin-top: 10px }
+.thread form { margin-block: 8px; padding: 0 }
+
+.account, dialog { color: var(--ink); padding: 22px; border: 1px solid var(--line); border-radius: 14px; width: min(94vw, 430px) }
+.account { margin: 12vh auto }
+.account form, dialog form { display: grid; gap: 12px }
+input, dialog select { font: inherit; padding: 8px; border-radius: 6px; background: var(--paper); color: var(--ink); border: 1px solid var(--blue); max-width: 100% }
+label input { display: block; width: 100%; margin: 4px 0 }
+dialog::backdrop { background: #25222566 }
+.member { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line) }
+.member div { flex: 1; overflow-wrap: anywhere }
+dialog button, .thread form button { margin: 4px 4px 0 0 }
+.profile, nav h3 { font-size: 13px; color: var(--wine); overflow-wrap: anywhere }
+nav h3 { margin: 12px 8px 4px }
+.versions p, dialog p { overflow-wrap: anywhere }
+.thread a { color: var(--burgundy); font-size: 13px }
+.profile { max-width: 35% }

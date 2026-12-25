@@ -1,4 +1,6 @@
-# Collaborative visual document review platform
+# DraftBoard
+
+Real-Time Collaborative Document Review Platform
 
 ## Project objective
 

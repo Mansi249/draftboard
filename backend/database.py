@@ -1,3 +1,5 @@
+"""Share a connection pool within a process and give each request its own ORM session."""
+
 from collections.abc import Iterator
 
 from sqlalchemy import create_engine, text
@@ -5,7 +7,9 @@ from sqlalchemy.orm import Session
 
 from config import settings
 
-engine = create_engine(settings.database_url, pool_pre_ping=True)
+# A container restart can leave dead connections in the pool. Pre-ping checks them
+# at checkout. An interrupted transaction still needs explicit recovery.
+engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
 
 
 def database_identity(session: Session) -> str:
@@ -19,5 +23,7 @@ def database_identity(session: Session) -> str:
 
 def get_db() -> Iterator[Session]:
     """FastAPI dependency. Callers commit explicitly. Close rolls back pending work."""
+    # FastAPI caches this dependency within a request, so the document lookup and
+    # the route can share one transaction. Leaving the context releases its connection.
     with Session(engine) as session:
         yield session

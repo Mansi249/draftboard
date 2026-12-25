@@ -1,10 +1,12 @@
-type Point = { x: number; y: number }
+/** Convert between browser coordinates, visible crop fractions and normalized full-page coordinates. */
+
+export type Point = { x: number; y: number }
 type Size = { width: number; height: number }
 export type Rect = Point & Size
 
 const clamp = (n: number) => Math.max(0, Math.min(1, n))
 
-// The image fills the canvas. CSS ratios equal original image ratios at any DPR.
+// CSS ratios locate a point in the visible crop at any device pixel ratio.
 export function point(clientX: number, clientY: number, box: Size & { left: number; top: number }): Point {
   return {
     x: clamp((clientX - box.left) / box.width),
@@ -12,6 +14,7 @@ export function point(clientX: number, clientY: number, box: Size & { left: numb
   }
 }
 
+/** Normalize either drag direction and apply the minimum size in displayed pixels. */
 export function rectangle(a: Point, b: Point, display: Size): Rect | null {
   const width = Math.abs(a.x - b.x)
   const height = Math.abs(a.y - b.y)
@@ -24,4 +27,38 @@ export function pixels(rect: Rect, size: Size): Rect {
     x: rect.x * size.width, y: rect.y * size.height,
     width: rect.width * size.width, height: rect.height * size.height,
   }
+}
+
+export type View = Point & { zoom: number; vertical?: number }
+export const fit: View = { zoom: 1, x: 0, y: 0 }
+
+// Position the top-left of the visible crop in original-image fractions.
+export function viewport(zoom: number, x: number, y: number, vertical = 1): View {
+  // The crop spans 1 / scale of the original, so its far edge reaches 1 at this maximum offset.
+  const limit = (v: number, scale: number) => Math.max(0, Math.min(1 - 1 / scale, v))
+  const crop = { zoom, x: limit(x, zoom), y: limit(y, zoom * vertical) }
+  return vertical === 1 ? crop : { ...crop, vertical }
+}
+
+export function zoomAround(view: View, zoom: number, anchor: Point) {
+  // Keep origin + anchor / zoom constant at the pointer until a page boundary limits travel.
+  const delta = 1 / view.zoom - 1 / zoom
+  const vertical = view.vertical ?? 1
+  return viewport(zoom, view.x + anchor.x * delta, view.y + anchor.y * delta / vertical, vertical)
+}
+
+export function zoomAtCenter(view: View, zoom: number) {
+  return zoomAround(view, zoom, { x: .5, y: .5 })
+}
+
+/** Undo the crop and zoom before saving rectangles or sending cursors. */
+export function imagePoint(p: Point, view: View): Point {
+  return { x: clamp(view.x + p.x / view.zoom), y: clamp(view.y + p.y / view.zoom / (view.vertical ?? 1)) }
+}
+
+/** Invert imagePoint for remote pointers and hide those outside the visible crop. */
+export function viewPoint(p: Point, view: View): Point | null {
+  const x = (p.x - view.x) * view.zoom
+  const y = (p.y - view.y) * view.zoom * (view.vertical ?? 1)
+  return x < 0 || x > 1 || y < 0 || y > 1 ? null : { x, y }
 }

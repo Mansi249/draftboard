@@ -1,7 +1,9 @@
+"""Verify migrations and database constraints independently of API validation."""
+
 import asyncio
 from uuid import UUID, uuid4
 
-import httpx
+import httpx2 as httpx
 import pytest
 from alembic import command
 from fastapi import Depends, FastAPI
@@ -18,7 +20,7 @@ def test_migration_round_trip(test_engine, migrations):
     with test_engine.connect() as connection:
         assert connection.scalar(text("SELECT current_database()")) == test_engine.url.database
         assert test_engine.url.database.startswith("review_test_")
-    tables = {"documents", "annotations"}
+    tables = {"documents", "annotations", "document_series", "annotation_replies"}
     assert tables <= set(inspect(test_engine).get_table_names())
     command.downgrade(migrations, "base")
     assert tables.isdisjoint(inspect(test_engine).get_table_names())
@@ -30,6 +32,60 @@ def test_migration_round_trip(test_engine, migrations):
         assert inspector.get_pk_constraint(table)["constrained_columns"] == ["id"]
         assert fields in [index["column_names"] for index in inspector.get_indexes(table)]
     command.check(migrations)
+
+
+def test_upgrade_preserves_existing_image_and_annotation(test_engine, migrations):
+    assert test_engine.url.database.startswith("review_test_")
+    command.downgrade(migrations, "0001")
+    with test_engine.begin() as db:
+        doc = db.scalar(text("""
+            INSERT INTO documents(original_filename, object_key, content_type, size_bytes, width, height, status)
+            VALUES ('old.png', 'old', 'image/png', 12, 4, 3, 'ready') RETURNING id
+        """))
+        db.execute(text("""
+            INSERT INTO annotations(document_id, x, y, width, height, comment)
+            VALUES (:id, 0, 0, 1, 1, 'existing')
+        """), {"id": doc})
+    command.upgrade(migrations, "head")
+    with Session(test_engine) as db:
+        existing = db.get(Document, doc)
+        assert (existing.series_id, existing.version_number, existing.object_key) == (doc, 1, "old")
+        assert not existing.annotations[0].resolved and not existing.annotations[0].replies
+        assert (existing.page_count, existing.thumbnail_status) == (1, "none")
+        assert [(a.page, a.comment) for a in existing.annotations] == [(1, "existing")]
+        db.delete(existing)
+        db.commit()
+
+
+def test_legacy_discussion_migration(test_engine, migrations):
+    assert test_engine.url.database.startswith("review_test_")
+    command.downgrade(migrations, "0003")
+    uid, legacy = uuid4(), uuid4()
+    with test_engine.begin() as db:
+        db.execute(text("INSERT INTO document_series(id) VALUES (:id)"), {"id": uid})
+        db.execute(text("""
+            INSERT INTO documents(id,series_id,original_filename,object_key,content_type,size_bytes,width,height,status)
+            VALUES (:id,:id,'old.png','old','image/png',12,4,3,'ready')
+        """), {"id": uid})
+        note = db.scalar(text("""
+            INSERT INTO annotations(document_id,x,y,width,height,comment,resolved)
+            VALUES (:id,0,0,1,1,'old',true) RETURNING id
+        """), {"id": uid})
+        db.execute(text("""
+            INSERT INTO annotation_replies(annotation_id,reviewer_id,comment) VALUES (:id,:legacy,'legacy')
+        """), {"id": note, "legacy": legacy})
+    command.upgrade(migrations, "head")
+    with Session(test_engine) as db, db.begin():
+        doc = db.get(Document, uid)
+        assert doc.series.owner_id is None
+        item, = doc.annotations
+        response, = item.replies
+        assert item.resolved and item.author is None and not item.awaiting_review
+        assert response.reviewer_id == legacy and response.author is None
+        assert response.comment == "legacy"
+        db.delete(response)
+        db.flush()
+        db.delete(doc)
 
 
 def document(**changes):

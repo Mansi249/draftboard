@@ -1,0 +1,11 @@
+# Build the Linux thumbnail worker from the backend context with its own Docker ignore list.
+
+FROM python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY requirements.txt .
+RUN python -m pip install --no-cache-dir -r requirements.txt
+COPY *.py ./
+# Rendering untrusted originals does not require root privileges.
+USER 10001:10001
+CMD ["celery", "-A", "thumbnails:app", "worker", "--concurrency=1", "--loglevel=INFO", "--without-gossip", "--without-mingle"]

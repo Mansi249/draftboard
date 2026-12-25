@@ -1,0 +1,160 @@
+# Standalone stack. Only the local TLS terminator or test browser needs a published port.
+name: review-production
+x-settings: &settings
+  APP_ENV: production
+  APP_ORIGIN: ${APP_ORIGIN:?Set APP_ORIGIN}
+  COOKIE_SECURE: "true"
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+  POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+  S3_HOST: seaweedfs
+  S3_PORT: "8333"
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:?Set S3_ACCESS_KEY}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:?Set S3_SECRET_KEY}
+  S3_BUCKET: ${S3_BUCKET:?Set S3_BUCKET}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_PRESIGNED_URL_TTL: "60"
+
+x-dependencies: &dependencies
+  postgres: { condition: service_healthy }
+  redis: { condition: service_healthy }
+  seaweedfs: { condition: service_healthy }
+  migrate: { condition: service_completed_successfully }
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:92cf783251e15ab4849b717fed7a9ee04a1044e324113c2af1464316750855fd
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # Every-second AOF reduces broker loss. PostgreSQL still owns job state.
+  redis:
+    user: redis
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    volumes: [redis_data:/data]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+    # Feed configuration through stdin to keep the password out of process arguments.
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        case "$$REDIS_PASSWORD" in *[!a-fA-F0-9]*) echo "Use a hexadecimal Redis password"; exit 1;; esac
+        exec redis-server - <<EOF
+        requirepass $$REDIS_PASSWORD
+        save ""
+        appendonly yes
+        appendfsync everysec
+        EOF
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+    command:
+      - mini
+      - -dir=/data
+      # Browser CORS and object authorization are separate. Cross-origin reads still need a valid signature.
+      - -s3.allowedOrigins=${APP_ORIGIN:?Set APP_ORIGIN}
+      - -s3.autoCreateBucket=false
+      - -admin.allowInsecureBind=false
+      - -webdav.allowInsecureBind=false
+      - -vector=false
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?Set S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?Set S3_SECRET_KEY}
+      S3_BUCKET: ${S3_BUCKET:?Set S3_BUCKET}
+    volumes:
+      - seaweedfs_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8333/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 18
+    stop_grace_period: 30s
+
+
+  # This one-shot service uses the exact image that serves the migrated schema.
+  migrate:
+    image: ${COMPOSE_PROJECT_NAME}-api
+    build: ./backend
+    environment: *settings
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    image: ${COMPOSE_PROJECT_NAME}-api
+    pull_policy: never
+    environment:
+      <<: *settings
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+    volumes: [locks:/locks]
+    depends_on: *dependencies
+    stop_grace_period: 35s
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/ready', timeout=8)"]
+      interval: 15s
+      start_interval: 2s
+      start_period: 30s
+      timeout: 10s
+      retries: 4
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.worker
+    environment: *settings
+    depends_on: *dependencies
+    stop_grace_period: 100s
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD-SHELL", 'celery -A thumbnails:app inspect ping -d "celery@$$HOSTNAME" --timeout 5 | grep -q pong']
+      interval: 45s
+      start_period: 30s
+      start_interval: 5s
+      timeout: 12s
+      retries: 3
+
+  web:
+    build: ./frontend
+    ports: ["127.0.0.1:${WEB_PORT:-18089}:8080"]
+    depends_on:
+      api: { condition: service_healthy }
+    stop_signal: SIGQUIT
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/index.html"]
+      interval: 15s
+      start_period: 10s
+      start_interval: 2s
+      timeout: 4s
+      retries: 4
+
+volumes:
+  postgres_data:
+  seaweedfs_data:
+  redis_data:
+  locks:

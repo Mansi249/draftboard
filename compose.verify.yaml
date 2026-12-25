@@ -1,0 +1,8 @@
+# Loopback test override only. Never include this file in a production command.
+services:
+  migrate:
+    environment: { APP_ENV: test }
+  api:
+    environment: { APP_ENV: test, COOKIE_SECURE: "false" }
+  worker:
+    environment: { APP_ENV: test }

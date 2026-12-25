@@ -1,8 +1,13 @@
+"""Validate originals and coordinate the two database transactions around each storage write."""
+
 import logging
 from io import BytesIO
+from math import ceil, isfinite
 from pathlib import PurePath
-from uuid import uuid4
+from threading import Lock
+from uuid import UUID, uuid4
 
+import pymupdf
 from botocore.exceptions import ClientError
 from fastapi import HTTPException, UploadFile
 from PIL import Image, UnidentifiedImageError
@@ -14,26 +19,29 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 import storage
+from access import require, role_for
 from config import settings
 from database import database_identity
-from models import Document
+from models import Document, DocumentSeries
 from schemas import DocumentOut
 
 logger = logging.getLogger(__name__)
 
 
 class RequestSizeLimit:
-    """Bound POST bodies before multipart parsing, including chunked requests."""
+    """Bound write bodies before parsing, including chunked requests."""
 
     def __init__(self, app: ASGIApp):
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
-        if scope["type"] != "http" or scope["method"] != "POST":
+        if scope["type"] != "http" or scope["method"] not in {"POST", "PUT", "PATCH", "DELETE"}:
             return await self.app(scope, receive, send)
 
-        limit = settings.max_request_bytes
-        length = Headers(scope=scope).get("content-length")
+        headers = Headers(scope=scope)
+        multipart = headers.get("content-type", "").lower().startswith("multipart/form-data")
+        limit = settings.max_request_bytes if multipart and scope["method"] == "POST" else 64 * 1024
+        length = headers.get("content-length")
         if length is not None:
             if not length.isascii() or not length.isdecimal() or len(length) > 20:
                 return await JSONResponse({"detail": "Invalid Content-Length"}, 400)(scope, receive, send)
@@ -61,7 +69,40 @@ FORMATS = {
 }
 
 
-def validate_image(file: UploadFile) -> tuple[Document, bytes]:
+# Serialize MuPDF operations inside this API process. The worker renders in a separate process.
+_pdf_lock = Lock()
+MAX_PAGES = 100
+
+
+def pdf_info(data: bytes) -> tuple[int, int, int]:
+    """Check every page before exposing the file to the browser or thumbnail worker."""
+    if not data.rstrip().endswith(b"%%EOF"):
+        raise HTTPException(400, "Incomplete PDF")
+    try:
+        # FastAPI may run several synchronous handlers in threads. Serialize access to MuPDF in this process.
+        with _pdf_lock, pymupdf.open(stream=data, filetype="pdf") as pdf:
+            if pdf.needs_pass or pdf.xref_get_key(-1, "Encrypt")[0] != "null":
+                raise HTTPException(400, "Encrypted PDFs are not supported")
+            if pdf.is_repaired or pdf.page_count < 1:
+                raise HTTPException(400, "Invalid PDF structure")
+            if pdf.page_count > MAX_PAGES:
+                raise HTTPException(413, f"PDFs may have at most {MAX_PAGES} pages")
+            for index in range(pdf.page_count):
+                page = pdf.load_page(index)
+                rect = page.rect
+                if not all(isfinite(n) and 1 <= n <= 4096 for n in (rect.width, rect.height)):
+                    raise HTTPException(413, "PDF page dimensions outside supported range")
+                if not index:
+                    width, height = ceil(rect.width), ceil(rect.height)
+            if pdf.is_repaired:
+                raise HTTPException(400, "Invalid PDF structure")
+            return width, height, pdf.page_count
+    except (RuntimeError, ValueError, IndexError, OverflowError, pymupdf.FileDataError):
+        raise HTTPException(400, "Corrupt PDF") from None
+
+
+def validate_upload(file: UploadFile) -> tuple[Document, bytes]:
+    """Read at most one byte past the file limit so an oversized upload cannot look like a valid prefix."""
     name = (file.filename or "").strip()
     if not name or len(name) > 255 or any(c in "/\\" or not c.isprintable() for c in name):
         raise HTTPException(400, "Invalid filename")
@@ -69,8 +110,36 @@ def validate_image(file: UploadFile) -> tuple[Document, bytes]:
     if not data:
         raise HTTPException(400, "Empty file")
     if len(data) > settings.max_upload_bytes:
-        raise HTTPException(413, "Image file too large")
+        raise HTTPException(413, "File too large")
 
+    page_count = 1
+    if data.startswith(b"%PDF-"):
+        width, height, page_count = pdf_info(data)
+        mime, extensions = "application/pdf", (".pdf",)
+    else:
+        width, height, mime, extensions = image_info(data)
+
+    declared = (file.content_type or "").partition(";")[0].strip().lower()
+    if (PurePath(name).suffix.lower() not in extensions
+            or declared not in ("", "application/octet-stream", mime)):
+        raise HTTPException(415, "File contents do not match filename or media type")
+
+    doc_id = uuid4()
+    return Document(
+        id=doc_id,
+        original_filename=name,
+        object_key=f"documents/{doc_id}/original{extensions[0]}",
+        content_type=mime,
+        size_bytes=len(data),
+        page_count=page_count,
+        thumbnail_status="pending" if mime == "application/pdf" else "none",
+        width=width,
+        height=height,
+    ), data
+
+
+def image_info(data: bytes):
+    """Check image structure, then reopen and decode to catch truncated pixel data."""
     try:
         with Image.open(BytesIO(data), formats=tuple(FORMATS)) as image:
             width, height = image.size
@@ -84,39 +153,52 @@ def validate_image(file: UploadFile) -> tuple[Document, bytes]:
         # verify() consumes the parser. Reopen and fully decode to catch truncated pixels.
         with Image.open(BytesIO(data), formats=tuple(FORMATS)) as image:
             image.load()
+            # Quarter turns swap the axes used by the browser when displaying the original.
             if image.getexif().get(274) in (5, 6, 7, 8):
                 width, height = height, width
     except Image.DecompressionBombError:
         raise HTTPException(413, "Image dimensions too large") from None
     except UnidentifiedImageError:
-        raise HTTPException(415, "Expected a PNG, JPEG or static WebP image") from None
+        raise HTTPException(415, "Expected a PNG, JPEG, static WebP image or PDF") from None
     except (OSError, SyntaxError, ValueError, EOFError):
         raise HTTPException(400, "Corrupt image") from None
 
-    declared = (file.content_type or "").partition(";")[0].strip().lower()
-    if (PurePath(name).suffix.lower() not in extensions
-            or declared not in ("", "application/octet-stream", mime)):
-        raise HTTPException(415, "Image contents do not match filename or media type")
-
-    doc_id = uuid4()
-    return Document(
-        id=doc_id,
-        original_filename=name,
-        object_key=f"documents/{doc_id}/original{extensions[0]}",
-        content_type=mime,
-        size_bytes=len(data),
-        width=width,
-        height=height,
-    ), data
+    return width, height, mime, extensions
 
 
 def remove_pending(db: Session, result: DocumentOut) -> None:
-    db.execute(delete(Document).where(Document.id == result.id, Document.status == "pending"))
+    removed = db.scalar(delete(Document).where(
+        Document.id == result.id, Document.status == "pending").returning(Document.id))
+    if removed and result.version_number == 1:
+        db.execute(delete(DocumentSeries).where(DocumentSeries.id == result.series_id))
     db.commit()
 
 
-def save_upload(db: Session, file: UploadFile) -> DocumentOut:
-    doc, data = validate_image(file)
+def save_upload(db: Session, file: UploadFile, uid: UUID, series_id: UUID | None = None,
+                notes: str | None = None) -> DocumentOut:
+    """Reserve an immutable version, write the object outside SQL, then promote it to ready."""
+    if series_id is not None:
+        # Reject unauthorized revisions before decoding. Recheck when reserving.
+        with db.begin():
+            require(db, series_id, uid, "owner", "editor")
+    doc, data = validate_upload(file)
+    if series_id is None:
+        doc.series.owner_id = uid
+        doc.role = "owner"
+    else:
+        doc.uploaded_by = uid
+        doc.role = require(db, series_id, uid, "owner", "editor")
+        doc.revision_notes = notes
+        # Reserve monotonically, including uploads still in flight. Release before PUT.
+        # Lock this series row only. Accept gaps after failure so later reservations remain valid.
+        series = db.get(DocumentSeries, series_id, with_for_update=True)
+        if series is None or not db.scalar(select(Document.id).where(
+            Document.series_id == series_id, Document.status == "ready"
+        ).limit(1)):
+            raise HTTPException(404, "Document not found")
+        doc.series = series
+        doc.version_number = series.next_version
+        series.next_version += 1
     db.add(doc)
     db.flush()
     # Snapshot values before commit expires ORM attributes. Reading doc afterwards
@@ -139,6 +221,14 @@ def save_upload(db: Session, file: UploadFile) -> DocumentOut:
         else:
             logger.warning("Unconfirmed upload for document %s", result.id)
         raise
+
+    # A grant may have changed during storage I/O. Check again before making this revision visible.
+    if series_id and role_for(db, series_id, uid, lock=True) not in ("owner", "editor"):
+        db.rollback()
+        # This request has a confirmed PUT and has never attempted promotion.
+        if storage.delete_image(key, etag, owner):
+            remove_pending(db, result)
+        raise HTTPException(403, "Revision permission changed during upload")
 
     try:
         doc.status = "ready"
