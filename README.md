@@ -1,29 +1,111 @@
 # <img src="frontend/public/draftboard.svg" width="36" height="36" alt=""> DraftBoard
 
+[![DraftBoard CI on main](https://github.com/Mansi249/draftboard/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Mansi249/draftboard/actions/workflows/verify.yml?query=branch%3Amain)
+
 **Real-Time Collaborative Document Review Platform**
 
-Review images and multipage PDFs together. Mark a region, discuss it in context and link a correction to the exact page of a later revision.
+DraftBoard lets teams annotate images and multipage PDFs, discuss changes in real time and track corrections across revisions.
 
-A comment like “fix the label on the August chart” loses meaning when the chart moves. This application keeps the original rectangle and discussion attached to the file the reviewer saw. A reply can point to the corrected version. Reviewers can compare both before accepting a change.
+When a chart moves in a new revision, the original comment stays attached to the exact region the reviewer saw. The author can link a reply to the corrected page so the reviewer can check the change before accepting it.
 
 [Run the demo](#run-the-demo) · [Code walkthrough](docs/CODEBASE_GUIDE.md) · [Deployment](docs/DEPLOYMENT.md) · [Engineering review](ENGINEERING_REVIEW.md)
+
+## Application Screenshots
 
 ![Reviewer reading a resolved question about monthly visits, with a live collaborator cursor and a link to version 2](docs/screenshots/discussion.png)
 
 *Two browser sessions reviewing a synthetic trail report. The library shows the latest revision while Rowan reads the original.*
 
-## Review workflow
+| Review a correction | Inspect an image |
+| --- | --- |
+| [![Awaiting Review filter and decision controls](docs/screenshots/decision.png)](docs/screenshots/decision.png) | [![Image annotation marking the summit on a ridge profile](docs/screenshots/image.png)](docs/screenshots/image.png) |
+
+## Review Workflow
 
 1. **Share a document.** Upload a PNG, JPEG, still WebP or PDF. Invite a registered, verified collaborator as an editor, reviewer or viewer. A copied link still requires access.
 2. **Mark a region.** Draw a rectangle, comment and reply. Zoom, pan or scroll across PDF pages while the discussion panel follows the active page.
 3. **Submit a correction.** Upload a revision with notes. Attach a version and page reference to the original thread and submit it for review.
 4. **Decide.** Filter to **Awaiting Review**, follow the correction and accept it or request changes. Reopen a resolved discussion without losing its history.
 
-| Review a correction | Inspect an image |
-| --- | --- |
-| [![Awaiting Review filter and decision controls](docs/screenshots/decision.png)](docs/screenshots/decision.png) | [![Image annotation marking the summit on a ridge profile](docs/screenshots/image.png)](docs/screenshots/image.png) |
+## Technology Stack
 
-## Run the demo
+| Area | Technologies |
+| --- | --- |
+| Frontend | React, TypeScript, Vite, PDF.js, Canvas API |
+| Backend | Python, FastAPI, Pydantic, Uvicorn |
+| Database and migrations | PostgreSQL, SQLAlchemy, Psycopg, Alembic |
+| Real-time communication | WebSockets, Redis Pub/Sub |
+| Background processing | Celery, Redis broker, PyMuPDF |
+| Object storage | SeaweedFS (S3-compatible), Boto3 |
+| Infrastructure and CI | Docker, Docker Compose, Nginx, GitHub Actions |
+| Testing | pytest, Node.js test runner, Playwright |
+
+## Architecture
+
+```mermaid
+flowchart LR
+  UI["React + TypeScript<br/>Canvas and PDF.js"] -->|HTTP and WebSocket| Web["Nginx"]
+  Web -->|/api/| API["FastAPI"]
+  Web -->|Signed GET via /objects/| S3["SeaweedFS"]
+  API -->|SQLAlchemy| DB[(PostgreSQL)]
+  API -->|Private PUT and verification| S3
+  API <-->|Sessions, presence, Pub/Sub| Redis[(Redis)]
+  API -->|Committed PDF version ID| Queue["Celery queue in Redis DB 1"]
+  Queue --> Worker["Linux Celery worker"]
+  Worker -->|Claim and finish| DB
+  Worker -->|Read PDF, write preview| S3
+  Migrate["Alembic"] -->|Before API and worker startup| DB
+```
+
+The diagram shows the container build. The Windows development setup serves React with Vite and uses a direct, signed storage request with explicit CORS.
+
+## Key Engineering Decisions
+
+**PDF rendering and annotation alignment.** The viewer stores rectangles and cursors as fractions of the full page. It reverses the current crop and zoom before saving coordinates. Only visible pages mount canvases. PDF.js renders a sharper tile when movement settles, and device pixel ratio affects rendering resolution independently of the stored geometry.
+
+**Concurrent version uploads.** FastAPI locks the document series row, increments its counter and commits a pending version before uploading to storage. A unique constraint on the series and version number prevents duplicates. The highest ready version stays current even when uploads finish out of order. Failed uploads can leave gaps in the numbering.
+
+**Real-time synchronization.** REST writes commit to PostgreSQL before Redis Pub/Sub notifies WebSocket clients. Clients refresh the affected page from the API and reconcile on connection, reconnection and every 20 seconds. Duplicate notifications can trigger extra reads. A missed notification delays an update until the next refresh.
+
+**Presence and live cursors.** Each browser tab renews its Redis presence every 10 seconds with a 30-second expiry. Cursor movements stay out of PostgreSQL. A version-specific channel carries page events, while a separate series channel announces new revisions without switching the reader's view.
+
+**Authentication and access control.** Argon2id protects passwords. Expiring HttpOnly cookies identify server-side Redis sessions. Protected writes require a trusted origin and a session-bound CSRF header. Permissions cover historical versions, and active WebSockets recheck access every second. Previously signed download URLs can remain valid for up to 60 seconds after revocation.
+
+**Background previews.** Celery queues the committed PDF version ID. A worker claims the job in PostgreSQL, renders the first page and saves a private PNG for that version. A claim timestamp prevents a delayed worker from completing a newer attempt. Transient failures get up to three retries. Operators can requeue failed or interrupted jobs while the original PDF remains readable.
+
+**Storage consistency.** PostgreSQL and S3 cannot commit atomically. A lost acknowledgement can hide a successful write. The upload handler rechecks database state before attempting cleanup and leaves uncertain objects for [offline inspection](docs/DEVELOPMENT.md#offline-upload-recovery). Destructive cleanup requires stopped writers and verified ownership. The [engineering review](ENGINEERING_REVIEW.md) documents failure cases and query measurements.
+
+## Testing and Performance
+
+**Hosted CI.** The [GitHub Actions workflow](.github/workflows/verify.yml) passed the frontend, integration and container jobs on [commit `feb13cf`](https://github.com/Mansi249/draftboard/commit/feb13cf0557d13328adb0d6e386ae56a3656df27). The workflow checks TypeScript, production builds and Alembic schema consistency alongside automated tests.
+
+### Regression Baseline
+
+| Suite | Tests passed | Coverage |
+| --- | ---: | --- |
+| Backend | 146 | Authentication, permissions, migrations, storage and recovery |
+| Geometry | 8 | Coordinate transforms, bounds, zoom and pan |
+| Playwright | 16 | Browser workflows, PDF rendering, collaboration and worker integration |
+| **Total** | **170** | |
+
+### Local Performance Measurements
+
+Four concurrent clients shared one authenticated session and made 160 requests per run through Nginx. The workload covered document listing, version history, annotation retrieval and URL signing.
+
+| Run | Median | p95 | p99 | Errors |
+| --- | ---: | ---: | ---: | ---: |
+| During regression testing | 15.46 ms | 24.97 ms | 74.20 ms | 0% |
+| Repeat after restart | 15.64 ms | 22.24 ms | 28.11 ms | 0% |
+
+These [local measurements](docs/DEPLOYMENT.md#local-evidence-and-limits) used a small dataset and loopback networking. They exclude TLS, file transfers, concurrent uploads and sustained load.
+
+### Backup and Recovery Verification
+
+A local cold restore into an isolated project matched all seven database table digests and all 15 stored objects, including nine originals and six thumbnails. The [operational record](docs/OPERATIONS.md) also covers browser captures, container resource samples and the limits of same-host recovery.
+
+DraftBoard runs locally on a single host. Public release still requires trusted HTTPS, live email delivery checks, restricted service credentials, account recovery, operational monitoring and representative capacity tests.
+
+## Run the Demo
 
 Use Docker with Linux containers and Compose v2, Python 3.13+, Node.js 24+ and npm. Start in the repository root with port 18190 free. These commands use a dedicated `review10demo` project. Use a clean shell without exported database or storage overrides. The generator creates an ignored `.env.demo` once. Keep it with its volumes.
 
@@ -63,49 +145,7 @@ The [demo script](frontend/demo.mjs) creates new fictional accounts and document
 
 Press Enter in the terminal to close the demo windows. The stack remains available on [local port 18190](http://127.0.0.1:18190). Each rerun creates a separate pair of users. To work on source with Vite and Uvicorn, follow the [development guide](docs/DEVELOPMENT.md#run-on-windows).
 
-## Architecture
-
-```mermaid
-flowchart LR
-  UI["React + TypeScript<br/>Canvas and PDF.js"] -->|HTTP and WebSocket| Web["Nginx"]
-  Web -->|/api/| API["FastAPI"]
-  Web -->|Signed GET via /objects/| S3["SeaweedFS"]
-  API -->|SQLAlchemy| DB[(PostgreSQL)]
-  API -->|Private PUT and verification| S3
-  API <-->|Sessions, presence, Pub/Sub| Redis[(Redis)]
-  API -->|Committed PDF version ID| Queue["Celery queue in Redis DB 1"]
-  Queue --> Worker["Linux Celery worker"]
-  Worker -->|Claim and finish| DB
-  Worker -->|Read PDF, write preview| S3
-  Migrate["Alembic"] -->|Before API and worker startup| DB
-```
-
-The diagram shows the container build. The Windows development setup serves React with Vite and uses a direct, signed storage request with explicit CORS.
-
-### What keeps reviews consistent?
-
-| Decision | Why it matters |
-| --- | --- |
-| **Page coordinates in React and Canvas** | Store fractions of the full page. The viewer inverts the visible crop and zoom before saving. PDF.js renders visible pages and refines the visible tile at higher resolution. Device pixel ratio changes raster quality independently of stored coordinates. |
-| **PostgreSQL for version allocation** | FastAPI locks one series row, increments its counter and commits a pending reservation before storage I/O. A unique series/version pair backs the allocator. The highest ready number wins even if uploads finish out of order. Failed attempts can leave gaps. |
-| **REST writes and WebSocket notifications** | After commit, Redis Pub/Sub tells connected clients which page changed. Clients fetch authoritative snapshots on subscription, changes and every 20 seconds. Duplicate events can cause extra reads. Missed notifications do not erase saved work. |
-| **Temporary state in Redis** | Each tab renews its presence field every 10 seconds with a 30-second expiry. Cursor updates use page fractions and stay out of SQL. The version channel carries page events, while a series channel signals new versions without moving readers. |
-| **Server-side access checks** | Argon2id protects passwords. Expiring HttpOnly cookies identify Redis sessions. Protected writes require an allowed Origin and session-bound CSRF header. Series grants cover history. Active sockets recheck access every second. Existing download signatures can outlive revocation by up to 60 seconds. |
-| **Celery for optional work** | A worker claims a PDF version in PostgreSQL, renders page one and writes a private version-specific PNG. A claim timestamp protects newer attempts. Three bounded retries cover transient errors. The original remains readable during a preview failure. |
-
-PostgreSQL and S3 cannot commit atomically. A lost acknowledgement can mean a successful write. The upload path checks database state before compensation and leaves uncertain objects for [offline inspection](docs/DEVELOPMENT.md#offline-upload-recovery). Destructive cleanup requires stopped writers and verified ownership. [Engineering review](ENGINEERING_REVIEW.md) describes real failure cases and query measurements.
-
-## Evidence and limits
-
-| Check | Local evidence |
-| --- | --- |
-| Phase 9 regression baseline | 146 backend, 8 geometry and 16 Playwright tests passed. TypeScript, production builds and Alembic consistency passed. |
-| Authorized reads through Nginx | In the second 160-request run with four concurrent clients, median 15.64 ms, p95 22.24 ms, p99 28.11 ms and zero errors. One local session, small dataset, no TLS or file transfers. [Both runs and method](docs/DEPLOYMENT.md#local-evidence-and-limits). |
-| Portfolio rehearsal | Real browser captures, isolated resource sampling and a cold backup and restore comparison. [Operational record](docs/OPERATIONS.md). |
-
-The [GitHub Actions workflow](.github/workflows/verify.yml) defines push and pull-request checks. Hosted results are unverified. This is a local, single-host application. Public release still requires trusted HTTPS, live mail delivery checks, restricted service credentials, account recovery, operational monitoring and representative capacity tests.
-
-## Explore the implementation
+## Technical Documentation
 
 - [Source reading order and end-to-end flows](docs/CODEBASE_GUIDE.md)
 - [Developer setup, tests, Redis inspection and recovery](docs/DEVELOPMENT.md)
