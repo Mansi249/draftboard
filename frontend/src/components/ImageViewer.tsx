@@ -1,18 +1,31 @@
 /** Draw an image or visible PDF region and its overlays in the same coordinate system. */
 
-import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
-import { createPortal } from 'react-dom'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
 import { zoomAround, fit, imagePoint, point, rectangle, viewport, zoomAtCenter, viewPoint, type Point, type Rect } from '../geometry'
 import { annotatedPng, download, drawImage } from '../render'
 import type { Annotation } from '../types'
 import type { RemoteCursor } from '../useLiveDocument'
+
+export type DownloadActions = {
+  exportImage: (annotated: boolean) => Promise<void>
+  exporting: boolean
+  feedback?: string
+}
+
+export function DownloadButtons({ actions }: { actions: DownloadActions | null }) {
+  return <div>
+    <button disabled={!actions || actions.exporting} onClick={() => actions?.exportImage(false)}>Download original</button>
+    <button disabled={!actions || actions.exporting} onClick={() => actions?.exportImage(true)}>Export PNG</button>
+    {actions?.feedback && <small aria-live="polite">{actions.feedback}</small>}
+  </div>
+}
 
 type Props = {
   readOnly: boolean
   cursors: RemoteCursor[]
   move: (point: Point | null) => void
   image: HTMLImageElement | HTMLCanvasElement
-  actions?: HTMLDivElement | null
+  actions?: (actions: DownloadActions | null) => void
   renderPage?: (number: number, signal: AbortSignal, crop: {
     x: number; y: number; width: number; height: number; fullWidth: number
   }) => Promise<HTMLCanvasElement | HTMLImageElement>
@@ -152,7 +165,7 @@ export default function ImageViewer({ readOnly, image, original, filename, notes
     } else setPreview(rect)
   }
 
-  async function exportImage(annotated: boolean) {
+  const exportImage = useCallback(async (annotated: boolean) => {
     setExporting(true)
     setFeedback('Preparing download…')
     try {
@@ -165,13 +178,14 @@ export default function ImageViewer({ readOnly, image, original, filename, notes
     } finally {
       setExporting(false)
     }
-  }
+  }, [image, notes, original, filename, page])
 
-  const downloads = <div>
-    <button disabled={exporting} onClick={() => exportImage(false)}>Download original</button>
-    <button disabled={exporting} onClick={() => exportImage(true)}>Export PNG</button>
-    {renderPage && feedback && <small aria-live="polite">{feedback}</small>}
-  </div>
+  // Only the active page supplies handlers. Detach them before the old canvas is released.
+  useLayoutEffect(() => {
+    if (!actions) return
+    actions({ exportImage, exporting, feedback })
+    return () => actions(null)
+  }, [actions, exportImage, exporting, feedback])
   return <>
     {!renderPage && <div className="tools">
       <div>
@@ -181,9 +195,8 @@ export default function ImageViewer({ readOnly, image, original, filename, notes
         <button disabled={zoom === 1} onClick={() => { setView(fit); setPan(false) }}>Fit to view</button>
         <button disabled={!canPan} aria-pressed={pan && canPan} onClick={() => setPan(!pan)}>Pan</button>
       </div>
-      {downloads}
+      <DownloadButtons actions={{ exportImage, exporting }} />
     </div>}
-    {actions && createPortal(downloads, actions)}
     <div className={renderPage ? 'pdf-region' : 'stage'}>
       <div className="image-frame" style={renderPage ? { width: '100%', height: '100%' } : {
         width: 'min(100%, calc(var(--viewer-height) * ' + image.width / image.height + '))',

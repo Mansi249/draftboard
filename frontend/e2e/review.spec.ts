@@ -894,6 +894,40 @@ test('PDF pages, real worker preview and page-scoped collaboration', async ({ pa
     expect((await surface.boundingBox())!.width).toBeGreaterThan(box.width)
     await page.getByText('Exit fullscreen').click()
     await expect(page.locator('main:fullscreen')).toHaveCount(0)
+
+    // Reproduce narrow or wide-font toolbars on every OS. Hold the page read so we
+    // can inspect the otherwise short interval between two virtual page mounts.
+    await page.addStyleTag({ content: '.reader-tools > div:last-child { width: 170px }' })
+    await page.getByText('Fit page', { exact: true }).click()
+    const originalButton = page.getByRole('button', { name: 'Download original' })
+    const exportButton = page.getByRole('button', { name: 'Export PNG' })
+    await expect(exportButton).toBeEnabled()
+    expect((await exportButton.boundingBox())!.y).toBeGreaterThan((await originalButton.boundingBox())!.y)
+    const height = await scroll.evaluate(el => el.clientHeight)
+    const releaseLast = gate()
+    await page.route('**/annotations?page=100', async route => {
+      await releaseLast.wait
+      await route.continue()
+    }, { times: 1 })
+    // Fit page derives every preceding page's height from this viewport. Check the
+    // scroll offset too. A sharp tile alone would not catch a shifted viewport.
+    let loadingTop: number
+    try {
+      await number(page).selectOption('100')
+      await expect(page.locator('[data-page="100"]')).toContainText('Opening page')
+      await expect(originalButton).toBeDisabled()
+      await expect(exportButton).toBeDisabled()
+      expect(await scroll.evaluate(el => el.clientHeight)).toBe(height)
+      loadingTop = await scroll.evaluate(el => el.scrollTop)
+    } finally {
+      releaseLast.release()
+    }
+    await expect(page.locator('[data-page="100"][aria-current] canvas')).toHaveAttribute('data-detail', 'sharp')
+    await expect(originalButton).toBeEnabled()
+    await expect(exportButton).toBeEnabled()
+    expect(await scroll.evaluate(el => el.clientHeight)).toBe(height)
+    expect(await scroll.evaluate(el => el.scrollTop)).toBe(loadingTop)
+    expect((await downloaded(page, 'Export PNG')).name).toBe('proof-page-100-annotated.png')
     expect(pageErrors).toEqual([])
   } finally {
     await peer.close()

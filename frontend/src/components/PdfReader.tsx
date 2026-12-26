@@ -2,10 +2,11 @@
 
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import type { View } from '../geometry'
+import { DownloadButtons, type DownloadActions } from './ImageViewer'
 
 export type Slot = {
   view: View
-  actions: HTMLDivElement | null
+  actions?: (actions: DownloadActions | null) => void
   sidebar: HTMLDivElement | null
   activate: () => void
 }
@@ -20,7 +21,7 @@ type Props = {
 
 export default function PdfReader({ initialPage, ratios, heading, hideCursor, children }: Props) {
   const scroller = useRef<HTMLDivElement>(null)
-  const [actions, setActions] = useState<HTMLDivElement | null>(null)
+  const [actions, setActions] = useState<DownloadActions | null>(null)
   const [sidebar, setSidebar] = useState<HTMLDivElement | null>(null)
   const [page, setPage] = useState(Number.isInteger(initialPage) && ratios[initialPage - 1] ? initialPage : 1)
   const [pan, setPan] = useState(false)
@@ -141,7 +142,9 @@ export default function PdfReader({ initialPage, ratios, heading, hideCursor, ch
           <button aria-pressed={mode === 'page'} onClick={() => fitTo('page')}>Fit page</button>
           <button aria-pressed={pan} onClick={() => setPan(!pan)}>Pan</button>
         </div>
-        <div ref={setActions} />
+        {/* Wrapped buttons change the available height. Removing them between page loads
+            would resize every fit-to-page box and unmount the very page being rendered. */}
+        <div><DownloadButtons actions={actions} /></div>
       </div>
       <div className="pdf-scroll" ref={scroller} tabIndex={0} aria-label="PDF pages"
         data-pan={pan} onScroll={readPosition}
@@ -173,7 +176,7 @@ export default function PdfReader({ initialPage, ratios, heading, hideCursor, ch
             const active = page === p.index + 1
             return <div key={p.index} data-page={p.index + 1} aria-current={active ? 'page' : undefined}
               style={{ position: 'absolute', left, top, width, height }}>
-              {children(p.index + 1, { view, actions: active ? actions : null,
+              {children(p.index + 1, { view, actions: active ? setActions : undefined,
                 sidebar: active ? sidebar : null, activate: () => setPage(p.index + 1) })}
             </div>
           })}
