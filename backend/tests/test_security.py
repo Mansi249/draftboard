@@ -24,7 +24,10 @@ def account(verified=True):
     client = TestClient(app, headers=START)
     body = dict(email=f"{uuid4()}@example.org", password=secrets.token_urlsafe())
     result = client.post("/auth/register", json=dict(name="Alex", **body))
-    assert result.status_code == 201
+    assert result.status_code == 202
+    assert "set-cookie" not in result.headers
+    result = client.post("/auth/login", json=body)
+    assert result.status_code == 200
     assert "httponly" in result.headers["set-cookie"].lower()
     assert "samesite=strict" in result.headers["set-cookie"].lower()
     client.headers["X-Review-CSRF"] = result.json()["csrf"]
@@ -78,7 +81,7 @@ def test_session_csrf_expiry_and_rate_limit(test_engine):
     assert auth.sessions.ttl(auth.key("session", sid)) > 0
     auth.sessions.expire(auth.key("session", sid), 0)
     assert client.get("/documents").status_code == 401
-    for _ in range(6):
+    for _ in range(7):
         assert client.post("/auth/login", headers=START, json=body | {"password": secrets.token_hex()}).status_code == 401
     assert client.post("/auth/login", headers=START, json=body).status_code == 429
 
@@ -208,3 +211,139 @@ def test_write_limits_cors_and_error_privacy(test_engine):
     headers = {"Access-Control-Request-Method": "PUT", "Access-Control-Request-Headers": "X-Review-CSRF"}
     assert user.options(path, headers=headers).headers["access-control-allow-credentials"] == "true"
     assert user.options(path, headers=headers | {"Origin": "https://untrusted.example"}).status_code == 400
+
+
+def test_registration_conflict_is_neutral_and_keeps_credentials(test_engine):
+    client = TestClient(app, headers=START)
+    body = dict(email=f"{uuid4()}@example.org", password=secrets.token_urlsafe())
+    first = client.post("/auth/register", json=dict(name="Alex", **body))
+    duplicate = dict(name="Someone", email=body["email"].upper(), password=secrets.token_urlsafe())
+    second = client.post("/auth/register", json=duplicate)
+    assert first.status_code == second.status_code == 202
+    assert first.content == second.content
+    assert all("set-cookie" not in response.headers for response in (first, second))
+    assert client.get("/auth/me").status_code == 401
+    assert client.post("/auth/login", json=body | {"password": duplicate["password"]}).status_code == 401
+    result = client.post("/auth/login", json=body)
+    assert result.json()["name"] == "Alex" and not result.json()["email_verified"]
+
+
+def test_login_budgets_protect_returning_browser_and_other_networks(test_engine, monkeypatch):
+    client, body = account()
+    assert client.post("/auth/logout").status_code == 204
+    stranger = TestClient(app, headers=START, client=("192.0.2.80", 50000))
+    wrong = body | {"password": secrets.token_urlsafe()}
+    # Untrusted headers must not split a single source into multiple budgets.
+    for i in range(6):
+        response = stranger.post("/auth/login", json=wrong, headers={"X-Real-IP": f"192.0.2.{i}"})
+        assert response.status_code == (401 if i < 5 else 429)
+    monkeypatch.setattr(auth.settings, "trusted_proxy_ip", "testclient")
+    other = TestClient(app, headers=START | {"X-Real-IP": "192.0.2.10"})
+    assert other.post("/auth/login", json=body).status_code == 200
+    stranger = TestClient(app, headers=START)
+    # First login + five wrong + another network's login leaves one attempt.
+    for i in range(2):
+        response = stranger.post("/auth/login", json=wrong, headers={"X-Real-IP": f"192.0.2.{20+i}"})
+        assert response.status_code == (401 if i == 0 else 429)
+    assert client.get("/auth/me").status_code == 401
+    assert client.post("/auth/login", headers=START, json=body).status_code == 200
+
+
+def test_usage_is_per_user_and_action_with_expiry(test_engine, monkeypatch):
+    monkeypatch.setattr(auth.settings, "annotations_per_minute", 1)
+    monkeypatch.setattr(auth.settings, "replies_per_minute", 1)
+    for _ in range(2):
+        client, _ = account()
+        uid = UUID(client.get("/auth/me").json()["id"])
+        old, _ = seed(test_engine, uid)
+        url = old + "/annotations"
+        note = client.post(url, json=RECT)
+        assert note.status_code == 201
+        blocked = client.post(url, json=RECT)
+        assert blocked.status_code == 429 and 1 <= int(blocked.headers["retry-after"]) <= 60
+        replies = url + "/" + note.json()["id"] + "/replies"
+        assert client.post(replies, json={"comment": "OK"}).status_code == 201
+        assert client.post(replies, json={"comment": "OK"}).status_code == 429
+        counter = auth.key("annotations", str(uid))
+        assert 0 < auth.sessions.ttl(counter) <= 60
+        auth.sessions.expire(counter, 0)
+        assert client.post(url, json=RECT).status_code == 201
+
+
+def test_batched_checks_distinguish_sessions_and_missed_grant_changes(test_engine, selects, monkeypatch):
+    import live
+    from models import Grant
+    owner, _ = account()
+    peer, body = account()
+    owner_id = UUID(owner.get("/auth/me").json()["id"])
+    uid = UUID(peer.get("/auth/me").json()["id"])
+    old, new = seed(test_engine, owner_id)
+    assert owner.put(old + "/collaborators", json=dict(email=body["email"], role="viewer")).status_code == 204
+
+    def check(client, path):
+        token = client.cookies.get(auth.COOKIE)
+        doc = UUID(path.split("/")[-1])
+        return auth.key("session", token), doc, live.ready_version(doc, token)
+
+    first, second = check(owner, old), check(peer, new)
+    expired = (auth.key("session", uuid4().hex), *second[1:])
+    reads = []
+    mget = auth.sessions.mget
+
+    def record(keys):
+        reads.append(len(keys))
+        return mget(keys)
+
+    monkeypatch.setattr(auth.sessions, "mget", record)
+    selects.clear()
+    assert live.revalidate([first, second, expired]) == {first, second}
+    assert reads == [3] and len(selects) == 1
+    with peer.websocket_connect(new + "/live") as socket:
+        assert socket.receive_json()["type"] == "ready"
+        # Bypass all notification paths to simulate a missed invalidation.
+        with Session(test_engine) as db, db.begin():
+            grant = db.scalar(select(Grant).where(Grant.user_id == uid))
+            grant.role = "editor"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            socket.receive_json()
+        assert closed.value.code == 4403
+    assert live.revalidate([first, second]) == {first}
+
+
+def test_keyset_pages_preserve_history_and_timestamp_ties(test_engine):
+    client, _ = account()
+    uid = UUID(client.get("/auth/me").json()["id"])
+    docs = [seed(test_engine, uid) for _ in range(3)]
+
+    def collect(url):
+        ids = []
+        after = None
+        while True:
+            result = client.get(url, params={"limit": 1, **({"after": after} if after else {})})
+            assert result.status_code == 200 and len(result.json()) == 1
+            value = result.json()[0]["id"]
+            assert value not in ids
+            ids.append(value)
+            after = result.headers.get("x-next-cursor")
+            if not after:
+                return ids
+
+    assert set(collect("/documents")) == {new.split("/")[-1] for _, new in docs}
+    old, new = docs[0]
+    assert collect(old + "/versions") == [new.split("/")[-1], old.split("/")[-1]]
+    notes = old + "/annotations"
+    assert client.post(notes, json=RECT | {"page": 2}).status_code == 201
+    ids = [client.post(notes, json=RECT).json()["id"] for _ in range(3)]
+    from models import Annotation
+    with Session(test_engine) as db, db.begin():
+        rows = db.scalars(select(Annotation).where(Annotation.document_id == UUID(old.split("/")[-1]))).all()
+        for row in rows:
+            row.created_at = rows[0].created_at
+    assert collect(notes) == sorted(ids)
+    first = client.get(notes + "?limit=1")
+    assert client.post(notes, json=RECT).status_code == 201
+    rest = client.get(notes, params={"after": first.headers["x-next-cursor"]})
+    assert [row["id"] for row in rest.json()] == sorted(ids)[1:]
+    assert len(collect(notes)) == 4
+    assert client.get(notes + "?after=invalid").status_code == 422
+    assert client.get("/documents?limit=101").status_code == 422

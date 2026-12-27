@@ -1,5 +1,6 @@
 """Opaque sessions scoped to this PostgreSQL database, stored in Redis DB 2."""
 import hashlib
+from ipaddress import ip_address
 import secrets
 from threading import BoundedSemaphore
 from typing import Annotated
@@ -13,7 +14,7 @@ from redis import Redis
 from redis.retry import Retry
 from redis.backoff import NoBackoff
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, undefer
 
 import database
@@ -22,6 +23,8 @@ from models import User
 
 ORIGINS = [settings.app_origin] if settings.app_origin else ["http://localhost:5173", "http://127.0.0.1:5173"]
 COOKIE = "review_sid"
+BROWSER = "review_browser"
+BROWSER_TTL = 30 * 86400
 router = APIRouter(prefix="/auth", tags=["Accounts"])
 hasher = PasswordHasher(type=Type.ID)
 # Bound simultaneous memory-hard operations in each API process.
@@ -118,48 +121,86 @@ def profile(user: User, token: str):
 def start(user: User, request: Request, response: Response):
     """Replace the presented session in Redis before sending a fresh cookie to the browser."""
     token = secrets.token_urlsafe(32)
+    # A random, email-bound marker gives returning browsers an independent
+    # attempt budget. It confers no session, identity or password exemption.
+    browser = secrets.token_urlsafe(32)
     previous = request.cookies.get(COOKIE)
     with sessions.pipeline() as pipe:
         if previous:
             pipe.delete(key("session", previous))
+        pipe.set(key("browser", browser), key("email", user.email), ex=BROWSER_TTL)
         pipe.set(key("session", token), str(user.id), ex=settings.session_seconds)
         pipe.execute()
     # The browser attaches the cookie automatically. React receives only the CSRF
     # proof in the profile. Secure is configurable for local HTTP development.
+    response.set_cookie(BROWSER, browser, httponly=True, secure=settings.cookie_secure,
+                        samesite="strict", max_age=BROWSER_TTL, path="/")
     response.set_cookie(COOKIE, token, httponly=True, secure=settings.cookie_secure,
                         samesite="strict", max_age=settings.session_seconds)
     response.headers["Cache-Control"] = "no-store"
     return profile(user, token)
 
 
-def limit(request: Request, email: str):
-    """Count attempts before spending Argon2 memory, across API processes sharing Redis."""
-    # Before login there is no session secret. This public header forces a browser
-    # preflight and the server also checks Origin.
+# One Redis round trip per decision. Stop at the first exhausted layer so
+# repeatedly hitting a local limit cannot drain the distributed account budget.
+_WINDOW = """
+for i, name in ipairs(KEYS) do
+    local count = redis.call('INCR', name)
+    if count == 1 then redis.call('EXPIRE', name, 60) end
+    if count > tonumber(ARGV[i]) then return redis.call('TTL', name) + 1 end
+end
+return 0
+"""
+
+
+def enforce(*limits: tuple[str, int]):
+    counters, maxima = zip(*limits)
+    retry = sessions.eval(_WINDOW, len(counters), *counters, *maxima)
+    if retry:
+        raise HTTPException(429, "Too many requests. Try again shortly.",
+                            headers={"Retry-After": str(min(60, retry))})
+
+
+def usage(uid: UUID, action: str, maximum: int):
+    enforce((key(action, str(uid)), maximum))
+
+
+def client_address(request: Request):
+    peer = request.client.host
+    if settings.trusted_proxy_ip and peer == settings.trusted_proxy_ip:
+        try:
+            return str(ip_address(request.headers.get("x-real-ip", "")))
+        except ValueError:
+            pass
+    return peer
+
+
+def limit(request: Request, email: str, *, registration=False):
+    """Bound hashing work across processes while reserving capacity for returning browsers."""
     check_write(request, "sign-in")
-    for counter, maximum in ((key("ip", request.client.host), 60), (key("login", email), 8)):
-        with sessions.pipeline() as pipe:
-            # NX sets the timer only once, so later attempts cannot extend the window.
-            count, _ = pipe.incr(counter).expire(counter, 60, nx=True).execute()
-        if count > maximum:
-            raise HTTPException(429, "Too many attempts. Try again in a minute.")
+    address = client_address(request)
+    if registration:
+        enforce((key("signup", address), 60), (key("signup-pair", address + ":" + email), 5))
+        return
+    marker = request.cookies.get(BROWSER)
+    known = marker and sessions.get(key("browser", marker)) == key("email", email)
+    lane = "returning" if known else "login"
+    enforce((key(lane + "-ip", address), 60),
+            (key(lane + "-pair", address + ":" + email), 8 if known else 5),
+            (key(lane, email), 8))
 
 
-@router.post("/register", status_code=201)
-def register(body: Registration, request: Request, response: Response, db: DB) -> Account:
-    limit(request, body.email)
+@router.post("/register", status_code=202)
+def register(body: Registration, request: Request, db: DB):
+    limit(request, body.email, registration=True)
+    # Hash both paths. A conflict must neither replace credentials nor mint
+    # a cookie that would disclose whether the insertion succeeded.
     with hash_slots:
-        user = User(email=body.email, name=body.name, password_hash=hasher.hash(body.password))
-    db.add(user)
-    try:
-        # Fetch generated fields and detach the profile before commit expires it.
-        # Only a committed account can proceed to session creation.
-        db.flush()
-        db.expunge(user)
-        db.commit()
-    except IntegrityError:
-        raise HTTPException(409, "Email already registered") from None
-    return start(user, request, response)
+        password_hash = hasher.hash(body.password)
+    db.execute(insert(User).values(email=body.email, name=body.name, password_hash=password_hash)
+               .on_conflict_do_nothing(index_elements=[User.email]))
+    db.commit()
+    return {"message": "Registration request received. Log in with your account credentials."}
 
 
 @router.post("/login")

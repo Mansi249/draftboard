@@ -8,6 +8,7 @@ export default function AccountGate({ children }: {
   children: (account: Account, logout: () => void) => ReactNode
 }) {
   const [user, setUser] = useState<Account | null>()
+  const [notice, setNotice] = useState('')
   const [register, setRegister] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -56,11 +57,18 @@ export default function AccountGate({ children }: {
 
   async function submit(form?: FormData) {
     setError('')
+    setNotice('')
     setBusy(true)
     try {
       if (form) {
-        change(await api.authenticate({ email: String(form.get('email')), password: String(form.get('password')),
-          name: register ? String(form.get('name')) : undefined }))
+        const credentials = { email: String(form.get('email')), password: String(form.get('password')) }
+        if (register) {
+          const result = await api.register({ ...credentials, name: String(form.get('name')) })
+          setNotice(result.message)
+          setRegister(false)
+          return
+        }
+        change(await api.authenticate(credentials))
       } else {
         await api.logout()
         change(null)
@@ -80,7 +88,8 @@ export default function AccountGate({ children }: {
   return <section className="account">
     <h1><img src="/draftboard.svg" alt="" width="34" height="34" />DraftBoard</h1>
     <p className="tagline">Real-Time Collaborative Document Review Platform</p>
-    <form onSubmit={event => { event.preventDefault(); void submit(new FormData(event.currentTarget)) }}>
+    {notice && <p role="status">{notice}</p>}
+    <form key={String(register)} onSubmit={event => { event.preventDefault(); void submit(new FormData(event.currentTarget)) }}>
       {register && <label>Display name<input required maxLength={60} name="name" autoComplete="name" /></label>}
       <label>Email<input type="email" required name="email" maxLength={254} autoComplete="username" /></label>
       <label>Password<input type="password" required minLength={12} maxLength={256} name="password"
@@ -89,7 +98,7 @@ export default function AccountGate({ children }: {
       {error && <p role="alert">{error}</p>}
       <button disabled={busy}>{register ? 'Register' : 'Log in'}</button>
     </form>
-    <button className="plain" disabled={busy} onClick={() => { setRegister(!register); setError('') }}>
+    <button className="plain" disabled={busy} onClick={() => { setRegister(!register); setError(''); setNotice('') }}>
       {register ? 'Back to login' : 'Create account'}</button>
   </section>
 }

@@ -49,10 +49,34 @@ Reference guidance used for the defensive review includes the OWASP [authenticat
 | Alembic upgrade and check | Development database upgraded from 0004 to 0005, no pending schema differences |
 | Python dependency consistency | pip check passed |
 
-The combined total is 162 tests. The browser suite uses isolated resources and simulates delivery of a verification code through the harness. Backend tests independently exercise issuance and redemption. No real clipboard or mailbox delivery was tested. The live notification warning comes from the deliberate Redis interruption. During development Playwright caught a zero-size canvas when a scroll cancelled a PDF tile. The final implementation releases a completed bitmap only after React detaches it. The PDF test now also checks for uncaught page errors.
+This earlier review verified 162 tests. The browser suite uses isolated resources and simulates delivery of a verification code through the harness. Backend tests independently exercise issuance and redemption. No real clipboard or mailbox delivery was tested. The live notification warning comes from the deliberate Redis interruption. During development Playwright caught a zero-size canvas when a scroll cancelled a PDF tile. The final implementation releases a completed bitmap only after React detaches it. The PDF test now also checks for uncaught page errors.
 
 Compared every pre-existing column before and after migration for 2 accounts, 6 series, 8 versions, 7 annotations, 2 replies and 2 grants. All values were unchanged. Compared ETag and length for 13 ready originals and previews. Both matched for every object. This comparison did not download or independently hash those files. No development ownership assignment or destructive cleanup ran.
 
 The [codebase guide](docs/CODEBASE_GUIDE.md) traces these decisions through the implementation. After adding inline documentation, all 33 Python files compiled and their syntax trees matched the pre-documentation snapshot when excluding docstrings. Compose validation and a fresh Alembic consistency check passed.
 
 See [README.md](README.md) for verification, migration, startup, test commands and offline recovery.
+
+## Security and scalability follow-up
+
+| Finding | Decision and evidence |
+| --- | --- |
+| High / login availability | A single source could drain the eight-attempt email budget with either login or registration. Separate registration from login. Redis checks address, pair and account in order within one Lua execution. A blocked pair cannot drain the remaining account allowance. An email-bound random cookie reserves a separate budget for returning browsers and grants no access. Fixed windows allow boundary bursts. Distributed traffic can still block unfamiliar browsers. |
+| Medium / registration disclosure | A conflict returned 409 while success issued a profile and session. Both paths now run Argon2id and use a conflict-safe insert, returning the same 202 response without cookies. Existing credentials and verification remain unchanged. This removes the direct response oracle. Timing and the ability to register then attempt login still allow inference. Mandatory mailbox activation would change existing ownership policy. |
+| High / unbounded storage | Per-file checks did not limit aggregate usage. A short owner row lock serializes reservations across series. Pending and ready originals count once, including editor revisions. Confirmed compensation and offline removal release bytes by deleting the row. Ambiguous writes stay reserved until inspected. Retrying a committed upload creates another file. No automatic deduplication is assumed. |
+| Medium / unbounded reads | Keyset batches reuse the status/time/UUID, series/version and document/page/time/UUID indexes. Selection and history are independent of loaded library pages. Complete page snapshots preserve counts and marker order. Individual threads and complete active-page snapshots can still be large. Keysets do not provide transaction isolation across requests. Reload the library for series that moved ahead of a cursor. |
+| Medium / repeated authorization | Idle sockets previously read the session and grant independently every second. Per-loop batches retain the check interval and compare each session, version and role. Pub/Sub alone can miss a change during interruption. Increasing the polling interval would increase the worst case for revocation, so no grant cache or invalidation dependency was introduced. |
+
+### Authorization measurement
+
+Eight concurrent monitor coroutines on one Linux event loop used distinct sessions, users and ready documents in an isolated PostgreSQL database and Redis instance. Over three rounds in 3.6 seconds, SQLAlchemy SELECT instrumentation counted **24 before and 3 after**. Redis command instrumentation counted **24 GETs before and 3 MGETs after**. This excludes handshakes, presence, publication and network traffic to browsers. It measures command count only. Each process batches independently, up to 256 checks per query. Slow dependencies can delay a round.
+
+### Frontend maintenance
+
+ESLint checks React hook usage, effect dependencies and JavaScript rules. The available typescript-eslint parser required TypeScript below 6.1. Babel parses TypeScript syntax while the existing TypeScript 7 compiler checks references and unused bindings across source, tooling and browser tests. This avoids false positives from the two JavaScript-only binding rules on TypeScript files. Ruff checks source, scripts and tests. Historical migration revisions are excluded. The browser harness must insert the backend path before its three local imports, documented with local E402 exceptions.
+
+### Latest local verification
+
+All 181 tests passed. The Linux Python 3.13 suite ran 154 tests against isolated services in 24.99 seconds. Playwright ran 18 tests in Linux Chromium in 1.1 minutes, including the real worker, multi-instance collaboration, paginated canvas and keyboard review. Windows ran nine geometry tests and the TypeScript and Vite production build. Focused Windows checks also covered security, quotas, pagination and sharing. The Windows Python 3.15 run reported a PyMuPDF ByteString deprecation warning.
+
+ESLint, strict TypeScript, Ruff, Compose configuration validation and actionlint 1.7.9 passed. Alembic upgraded the isolated database to 0005 and detected no schema drift. No new migration is required. This verification did not run the updated workflow on GitHub or measure public deployment capacity.

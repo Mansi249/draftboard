@@ -20,6 +20,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+      - run: npm run lint
       - run: npm test
       - name: TypeScript and Vite production build
         run: npm run build
@@ -57,14 +58,29 @@ jobs:
           cd frontend
           npm ci
           npx playwright install --with-deps chromium
+      - name: Check Python source and tests
+        run: backend/.venv/bin/ruff check backend scripts
       - name: Verify migrations and run backend integration tests
         run: |
           backend/.venv/bin/alembic -c backend/alembic.ini upgrade head
           backend/.venv/bin/alembic -c backend/alembic.ini check
           backend/.venv/bin/python -m pytest -q
       - name: Two-instance Playwright regression suite
+        id: browser
         run: npm run test:e2e
         working-directory: frontend
+      - name: Prepare sanitized browser diagnostics
+        if: failure() && steps.browser.outcome == 'failure'
+        id: diagnostics
+        run: python scripts/playwright_artifacts.py
+      - name: Upload failure timelines, screenshots and error context
+        if: failure() && steps.diagnostics.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-failure-${{ github.run_attempt }}
+          path: playwright-diagnostics/
+          retention-days: 5
+          if-no-files-found: warn
 
   containers:
     runs-on: ubuntu-latest

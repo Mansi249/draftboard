@@ -1,6 +1,6 @@
 /** Lay out continuous pages, mount visible slices and route controls to the active page. */
 
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import type { View } from '../geometry'
 import { DownloadButtons, type DownloadActions } from './ImageViewer'
 
@@ -95,7 +95,9 @@ export default function PdfReader({ initialPage, ratios, heading, hideCursor, ch
     return () => observer.disconnect()
   }, [])
 
-  useLayoutEffect(() => {
+  // Read the latest page boxes only on a layout change. Reacting to every
+  // page change here would snap ordinary scrolling back to the page top.
+  const restorePosition = useEffectEvent(() => {
     const el = scroller.current!
     if (!size.width) return
     const a = anchor.current
@@ -109,19 +111,21 @@ export default function PdfReader({ initialPage, ratios, heading, hideCursor, ch
     }
     previousWidth.current = size.width
     readPosition()
-  }, [mode, size])
+  })
+  useLayoutEffect(() => { restorePosition() }, [mode, size])
 
-  useLayoutEffect(() => {
-    const el = scroller.current!
-    function wheel(e: WheelEvent) {
+  const onWheel = useEffectEvent((e: WheelEvent) => {
       if (!e.ctrlKey) return
       e.preventDefault()
-      const rect = el.getBoundingClientRect()
+      const rect = scroller.current!.getBoundingClientRect()
       zoom(factor * Math.exp(-e.deltaY * (e.deltaMode ? .032 : .002)), e.clientX - rect.left, e.clientY - rect.top)
-    }
+  })
+  useLayoutEffect(() => {
+    const el = scroller.current!
+    const wheel = (event: WheelEvent) => onWheel(event)
     el.addEventListener('wheel', wheel, { passive: false })
     return () => el.removeEventListener('wheel', wheel)
-  })
+  }, [])
 
   return <>
     <section className="viewer pdf-viewer">

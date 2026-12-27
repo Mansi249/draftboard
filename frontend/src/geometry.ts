@@ -62,3 +62,23 @@ export function viewPoint(p: Point, view: View): Point | null {
   const y = (p.y - view.y) * view.zoom * (view.vertical ?? 1)
   return x < 0 || x > 1 || y < 0 || y > 1 ? null : { x, y }
 }
+
+/** Move in visible CSS pixels, then store the result in full-page fractions.
+ * The visible PDF slice can have different horizontal and vertical scales.
+ */
+export function keyboardRect(rect: Rect | null, view: View, size: Size,
+                             dx = 0, dy = 0, resize = false): Rect | null {
+  if (size.width < 6 || size.height < 6) return null
+  const full = { width: size.width * view.zoom, height: size.height * view.zoom * (view.vertical ?? 1) }
+  const start = imagePoint({ x: .35, y: .35 }, view)
+  const bounds = imagePoint({ x: 1, y: 1 }, view)
+  const axis = (origin: number, end: number, position: number, length: number, delta: number, pixels: number) => {
+    const minimum = 6 / pixels
+    const span = Math.min(end - origin, Math.max(minimum, length))
+    const at = Math.max(origin, Math.min(end - span, position + (resize ? 0 : delta / pixels)))
+    return [at, Math.max(minimum, Math.min(end - at, span + (resize ? delta / pixels : 0)))]
+  }
+  const [x, width] = axis(view.x, bounds.x, rect?.x ?? start.x, rect?.width ?? .3 / view.zoom, dx, full.width)
+  const [y, height] = axis(view.y, bounds.y, rect?.y ?? start.y, rect?.height ?? .3 * size.height / full.height, dy, full.height)
+  return { x, y, width, height }
+}

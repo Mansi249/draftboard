@@ -71,7 +71,9 @@ async def test_revision_permissions(client):
     email = f"{uuid4()}@example.org"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
                                  headers={"Origin": ORIGINS[1], "X-Review-CSRF": "sign-in"}) as peer:
-        user = await peer.post("/auth/register", json=dict(email=email, name="Editor", password=uuid4().hex))
+        credentials = dict(email=email, password=uuid4().hex)
+        assert (await peer.post("/auth/register", json=dict(name="Editor", **credentials))).status_code == 202
+        user = await peer.post("/auth/login", json=credentials)
         peer.headers["X-Review-CSRF"] = user.json()["csrf"]
         token = issue_challenge(UUID(user.json()["id"]))
         assert (await peer.post("/auth/verify-email", json={"code": token})).status_code == 200
@@ -561,7 +563,9 @@ async def test_revoked_during_revision_is_never_promoted(client, bucket, monkeyp
     email = f"{uuid4()}@example.org"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
                                  headers={"Origin": auth.ORIGINS[1], "X-Review-CSRF": "sign-in"}) as editor:
-        user = (await editor.post("/auth/register", json=dict(email=email, name="Editor", password=uuid4().hex))).json()
+        credentials = dict(email=email, password=uuid4().hex)
+        assert (await editor.post("/auth/register", json=dict(name="Editor", **credentials))).status_code == 202
+        user = (await editor.post("/auth/login", json=credentials)).json()
         editor.headers["X-Review-CSRF"] = user["csrf"]
         uid = UUID(user["id"])
         assert (await editor.post("/auth/verify-email", json={"code": auth.issue_challenge(uid)})).status_code == 200
@@ -599,3 +603,51 @@ async def test_concurrent_thread_changes(client):
     saved, = (await client.get(url)).json()
     assert len(saved["replies"]) == 6
     assert saved == next(r.json() for r in results if r.status_code == 200)
+
+
+async def test_owner_quota_serializes_originals_and_revisions(client, monkeypatch, bucket):
+    data = image()
+    monkeypatch.setattr(settings, "storage_quota_bytes", 2 * len(data))
+    first = (await upload(client, data)).json()
+    url = "/documents/" + first["series_id"] + "/versions"
+    revision = client.post(url, files={"file": ("next.png", data, "image/png")})
+    responses = await asyncio.gather(upload(client, data), revision)
+    assert sorted(r.status_code for r in responses) == [201, 409]
+    assert len(keys(bucket)) == 2
+    assert (await upload(client, data)).status_code == 409
+
+
+async def test_quota_released_on_refusal_and_offline_recovery(client, monkeypatch, tmp_path):
+    import cleanup_uploads
+    import maintenance
+
+    monkeypatch.setattr(maintenance, "LOCK_FILE", tmp_path / "quota.lock")
+    monkeypatch.setattr(settings, "storage_quota_bytes", len(image()))
+
+    def refused(*args):
+        raise ClientError({"Error": {"Code": "AccessDenied"},
+                           "ResponseMetadata": {"HTTPStatusCode": 403}}, "PutObject")
+
+    def interrupted(*args):
+        raise ReadTimeoutError(endpoint_url="http://test")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "put_image", refused)
+        assert (await upload(client)).status_code == 503
+        patch.setattr(storage, "put_image", interrupted)
+        assert (await upload(client)).status_code == 503
+    assert (await upload(client)).status_code == 409
+    monkeypatch.setattr(cleanup_uploads, "stale_before", lambda: datetime.now(timezone.utc) + timedelta(days=1))
+    assert [f.action for f in cleanup_uploads.reconcile(apply=True)] == ["remove-pending"]
+    assert (await upload(client)).status_code == 201
+
+
+async def test_upload_budgets_are_separate(client, monkeypatch):
+    monkeypatch.setattr(settings, "uploads_per_minute", 1)
+    monkeypatch.setattr(settings, "revisions_per_minute", 1)
+    first = await upload(client)
+    assert first.status_code == 201
+    assert (await upload(client)).status_code == 429
+    url = "/documents/" + first.json()["series_id"] + "/versions"
+    for status in (201, 429):
+        assert (await client.post(url, files={"file": ("next.png", image(), "image/png")})).status_code == status

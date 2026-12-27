@@ -1,7 +1,7 @@
 /** Draw an image or visible PDF region and its overlays in the same coordinate system. */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
-import { zoomAround, fit, imagePoint, point, rectangle, viewport, zoomAtCenter, viewPoint, type Point, type Rect } from '../geometry'
+import { keyboardRect, zoomAround, fit, imagePoint, point, rectangle, viewport, zoomAtCenter, viewPoint, type Point, type Rect } from '../geometry'
 import { annotatedPng, download, drawImage } from '../render'
 import type { Annotation } from '../types'
 import type { RemoteCursor } from '../useLiveDocument'
@@ -35,13 +35,15 @@ type Props = {
   original: Blob
   filename: string
   notes: Annotation[]
+  selected?: Rect
   draft: Rect | null
   onDraw: (rect: Rect | null) => void
 }
 
-export default function ImageViewer({ readOnly, image, original, filename, notes, draft, onDraw, cursors, move, page, view: saved, setView, renderPage, actions }: Props) {
+export default function ImageViewer({ readOnly, image, original, filename, notes, selected, draft, onDraw, cursors, move, page, view: saved, setView, renderPage, actions }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const drag = useRef<{ id: number; start: ReturnType<typeof point>; view: typeof fit; pan: boolean } | null>(null)
+  const [keyboard, setKeyboard] = useState<Rect | null>(null)
   const [preview, setPreview] = useState<Rect | null>(null)
   const [pan, setPan] = useState(false)
   const [exporting, setExporting] = useState(false)
@@ -70,7 +72,9 @@ export default function ImageViewer({ readOnly, image, original, filename, notes
     const el = canvas.current!
     const measure = () => {
       const box = el.getBoundingClientRect()
-      if (box.width && box.height) setSize({ width: box.width, height: box.height, ratio: devicePixelRatio })
+      if (box.width && box.height) setSize(previous =>
+        previous.width === box.width && previous.height === box.height && previous.ratio === devicePixelRatio
+          ? previous : { width: box.width, height: box.height, ratio: devicePixelRatio })
     }
     const observer = new ResizeObserver(measure)
     observer.observe(el)
@@ -91,6 +95,7 @@ export default function ImageViewer({ readOnly, image, original, filename, notes
       try {
         const result = await renderPage(page, controller.signal, { x, y, width: w, height: h, fullWidth: w * zoom })
         if (!controller.signal.aborted) setDetail({ key: tileKey, bitmap: result })
+        else if (result instanceof HTMLCanvasElement) result.width = result.height = 0
       } catch {
         if (!controller.signal.aborted) setFeedback('High-resolution rendering unavailable.')
       }
@@ -112,8 +117,8 @@ export default function ImageViewer({ readOnly, image, original, filename, notes
     if (tile) ctx.drawImage(tile, 0, 0, width, height)
     const fullHeight = height * zoom * vertical
     ctx.translate(-x * width * zoom, -y * fullHeight)
-    drawImage(ctx, image, width * zoom, fullHeight, notes, draft ?? preview, 1, !tile)
-  }, [image, tile, notes, draft, preview, x, y, zoom, vertical, width, height, w, h])
+    drawImage(ctx, image, width * zoom, fullHeight, notes, draft ?? keyboard ?? preview, 1, !tile)
+  }, [image, tile, notes, draft, keyboard, preview, x, y, zoom, vertical, width, height, w, h])
 
   function changeZoom(next: number) {
     if (drag.current) return
@@ -202,11 +207,36 @@ export default function ImageViewer({ readOnly, image, original, filename, notes
         width: 'min(100%, calc(var(--viewer-height) * ' + image.width / image.height + '))',
         aspectRatio: image.width + '/' + image.height, maxHeight: 'var(--viewer-height)',
       }}>
-        <canvas ref={canvas} aria-label="Image annotation area"
+        <canvas ref={canvas} aria-label="Image annotation area" id={'canvas-' + page}
+          tabIndex={!readOnly && (!renderPage || actions) ? 0 : -1}
+          aria-describedby={readOnly ? undefined : 'keys-' + page}
+          onBlur={() => setKeyboard(null)}
+          onKeyDown={event => {
+            // Scope commands to the canvas. Text fields, native scrolling and
+            // browser shortcuts retain their ordinary keyboard behavior.
+            if (readOnly || draft || drag.current || event.ctrlKey || event.metaKey || event.altKey) return
+            const key = event.key
+            if (key === 'Enter' && !event.repeat) {
+              event.preventDefault()
+              if (keyboard) {
+                onDraw(keyboard)
+                setKeyboard(null)
+              } else setKeyboard(keyboardRect(null, view, size))
+            } else if (keyboard && key === 'Escape') {
+              event.preventDefault()
+              setKeyboard(null)
+            } else if (keyboard && key.startsWith('Arrow')) {
+              event.preventDefault()
+              const dx = key === 'ArrowRight' ? 8 : key === 'ArrowLeft' ? -8 : 0
+              const dy = key === 'ArrowDown' ? 8 : key === 'ArrowUp' ? -8 : 0
+              setKeyboard(keyboardRect(keyboard, view, size, dx, dy, event.shiftKey))
+            }
+          }}
           data-detail={tile ? 'sharp' : undefined}
           style={{ position: 'absolute', inset: 0, width: '100%', height: '100%',
             cursor: pan && canPan ? 'grab' : draft || readOnly ? 'default' : 'crosshair' }}
           onPointerDown={event => {
+            setKeyboard(null)
             const panning = canPan && (pan || event.button === 1)
             if (((readOnly || draft) && !panning) || drag.current || (!panning && event.button !== 0) || !event.isPrimary) return
             if (panning) event.preventDefault()
@@ -226,6 +256,13 @@ export default function ImageViewer({ readOnly, image, original, filename, notes
             }
           }}
         />
+        {!readOnly && <span className="key-help" id={'keys-' + page}>
+          Enter to start or confirm. Arrows move. Shift + arrows resize. Escape cancels.
+        </span>}
+        {selected && <div className="selection-mask"><div style={{
+          left: (selected.x - x) * zoom * 100 + '%', top: (selected.y - y) * zoom * vertical * 100 + '%',
+          width: selected.width * zoom * 100 + '%', height: selected.height * zoom * vertical * 100 + '%',
+        }} /></div>}
         {cursors.map(cursor => {
           const at = viewPoint(cursor, view)
           return at && <div key={cursor.key} className="remote-cursor"

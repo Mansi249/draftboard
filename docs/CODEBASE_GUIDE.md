@@ -11,7 +11,7 @@ The first file and its series can have the same UUID. Use a second revision when
 
 ## 1. Recommended reading order
 
-1. Start with [App.tsx](../frontend/src/App.tsx). Follow `selectedId` into `Workspace` and compare a URL containing only `?document=` with one that also pins `version` and `page`.
+1. Start with [App.tsx](../frontend/src/App.tsx). Follow `Workspace` into [useDocuments.ts](../frontend/src/useDocuments.ts) and `selectedId` and compare a URL containing only `?document=` with one that also pins `version` and `page`.
 2. Match the calls in [api.ts](../frontend/src/api.ts) to [main.py](../backend/main.py) and the [document routes](../backend/routers/documents.py). Trace `GET /documents` before attempting a write.
 3. Read [models.py](../backend/models.py) beside [schemas.py](../backend/schemas.py). Compare what the database stores with what `DocumentOut` returns.
 4. Follow `save_upload` and `create_annotation` through their commit points. Then open [live.py](../backend/live.py) and [thumbnails.py](../backend/thumbnails.py) to see what can happen after the response.
@@ -30,15 +30,15 @@ The first file and its series can have the same UUID. Use a second revision when
 
 ## 3. Follow one HTTP request
 
-`Workspace` calls `api.documents`. The shared `request` helper includes cookies. FastAPI's outer CORS middleware also covers early errors from `RequestSizeLimit`. For a library read, `list_documents` declares `Current` and `Database`. FastAPI resolves `auth.current` and `database.get_db` before calling the handler.
+`Workspace` calls `useDocuments`, which loads one library batch with `api.documents`. The shared `request` helper includes cookies. FastAPI's outer CORS middleware also covers early errors from `RequestSizeLimit`. For a library read, `list_documents` declares `Current` and `Database`. FastAPI resolves `auth.current` and `database.get_db` before calling the handler.
 
 `get_db` yields one SQLAlchemy session per request. Dependencies such as `get_document` can reuse it. A query can start a transaction implicitly. Routes commit successful writes explicitly. Closing the session releases its connection and rolls back unfinished work. `flush` sends SQL and obtains generated values but a later rollback can still undo the write.
 
-`accessible` combines ownership, verified grants and file readiness in SQL. `list_documents` filters to ready files **before** choosing the highest version number per series with PostgreSQL `DISTINCT ON`. An upload in progress cannot displace a readable revision. `history` returns all accessible ready versions in descending order.
+`accessible` combines ownership, verified grants and file readiness in SQL. `list_documents` excludes rows with a newer ready sibling before applying the descending timestamp and UUID cursor. This keeps old versions from resurfacing and pending versions from hiding ready files. `history` seeks by decreasing version number. `list_annotations` advances by timestamp and UUID within a page and bounds a traversal by its latest creation time observed during the first batch. Inserts and edits can still race across requests. `snapshot` assembles batches before displaying any markers and live invalidations trigger another read.
 
 ## 4. Account and session lifecycle
 
-1. `AccountGate` checks `currentUser` against `GET /auth/me`. A missing session leads to the account form. Registration and login call `limit`, which checks the allowed Origin and a public `sign-in` header value, then counts attempts per IP and email in Redis. The header triggers browser preflight. It is public because no session exists yet.
+1. `AccountGate` checks `currentUser` against `GET /auth/me`. A missing session leads to the account form. Registration and login call `limit`, which checks the allowed Origin and a public `sign-in` header value, then applies [layered Redis budgets](DEVELOPMENT.md#request-budgets-and-storage). Registration hashes the submitted password and ignores conflicts without issuing a session. The header triggers browser preflight. It is public because no session exists yet.
 2. `login` explicitly loads the normally deferred password hash and releases the SQL connection before Argon2id verification. A semaphore bounds hashing to two operations per API process. Unknown addresses still incur hashing work.
 3. `start` replaces the presented Redis session and sets `review_sid` with HttpOnly and SameSite Strict. Secure is configurable for local HTTP. Redis DB 2 maps a hashed token key to a user UUID. Reads do not extend the default eight-hour lifetime.
 4. React holds the profile's CSRF proof in memory. `current` requires the corresponding `X-Review-CSRF` value and allowed Origin on protected writes. `request` checks which session started a failed request so an old 401 cannot clear a newer login.
@@ -50,7 +50,7 @@ An account can own its uploads before email verification. Receiving access by em
 
 1. `api.upload` sends multipart data to `upload_document` or `upload_version`. `RequestSizeLimit` counts incoming bytes even without a declared length. `single_file` checks the whole form. `validate_upload` applies the file limit and checks the declared type and extension against the decoded content.
 2. `image_info` checks pixel count and orientation. `pdf_info` inspects page bounds, encryption and repair status under a process-local lock. An existing series requires revision permission before decoding.
-3. `save_upload` reserves a version under a series row lock, flushes the pending record and snapshots response values before commit. Accessing expired ORM fields afterwards could quietly start another transaction during storage I/O.
+3. `save_upload` locks the series for revision allocation, then locks the owner before summing bytes across series. A separate statement sees prior reservations after the lock wait. The pending row reserves the bytes until promotion or cleanup. The handler snapshots response values before commit. Accessing expired ORM fields afterwards could quietly start another transaction during storage I/O.
 4. `put_image` uses a unique key and a conditional PUT. Metadata includes a digest and an `owner_tag` scoped to database identity, bucket and key. These checks assist cleanup. Bucket policy and credentials provide access control.
 5. After PUT, a revision's uploader must still have permission. `role_for` can lock the grant through the ready commit. Only then can the document route schedule publication or preview work.
 6. `get_image_url` and `get_thumbnail_url` depend on `get_document`. `image_url` signs a short GET locally with a lifetime capped at 60 seconds. `downloadFile` fetches directly from storage without API credentials and requests one new signature on 401 or 403. Revocation blocks new signatures but an issued URL can work until expiry.
@@ -63,12 +63,12 @@ An account can own its uploads before email verification. Receiving access by em
 
 [openPdf](../frontend/src/pdf.ts) measures pages before drawing. During movement the viewer can paint the base bitmap. After movement settles, `renderPage` translates a sharper viewport into a bounded tile. Scroll cancellation stops unfinished work. React releases a completed tile after detachment so the next paint cannot draw a zero-sized source. [annotatedPng](../frontend/src/render.ts) uses the uncropped source and saved notes.
 
-`PageReview` sends a draft through `api.createAnnotation`. [create_annotation](../backend/routers/annotations.py) checks readiness, role and page, commits, then schedules `live.publish`. The response confirms the write. A WebSocket notice tells other views which page to read again.
+`usePageReview` sends a draft through `api.createAnnotation`. [create_annotation](../backend/routers/annotations.py) checks readiness, role and page, commits, then schedules `live.publish`. The response confirms the write. A WebSocket notice tells other views which page to read again.
 
-- `live.live` validates Origin and session, then runs `receive`, `forward` and `monitor` together. Blocking access queries run in a thread pool. A changed authorization snapshot closes the connection with 4403.
+- `live.live` validates Origin and session, then runs `receive`, `forward` and `monitor` together. Every second `flush_checks` groups waiting sockets per event loop. `revalidate` reads session keys with MGET and joins exact document/user pairs against the same SQL policy as REST. Blocking access queries run in a thread pool. A changed authorization snapshot closes the connection with 4403.
 - `forward` waits for Redis subscription acknowledgements on `review:<database>:<version UUID>` and `review:<database>:<series UUID>:versions` before sending `ready`. The [browser hook](../frontend/src/useLiveDocument.ts) then joins and refreshes snapshots. A write before subscription is covered by the refresh.
 - `renew` gives each connection its own field in the version channel's `:presence` hash. Ten-second heartbeats renew a 30-second field expiry. One tab leaving removes only its field. Expiry covers a crashed process. Cursor positions travel through Redis and expire locally without SQL writes.
-- `useLiveDocument` coalesces pointer updates at about 15 per second. Page counters invalidate snapshots. `PageReview` discards reads overtaken by a local write and waits for outstanding writes when returning to a page. Repeated notices cause reads instead of appending duplicate annotations.
+- `useLiveDocument` coalesces pointer updates at about 15 per second. Page counters invalidate snapshots. `usePageReview` discards reads overtaken by a local write and waits for outstanding writes when returning to a page. Repeated notices cause reads instead of appending duplicate annotations.
 - Reconnection backs off from 0.5 to 8 seconds. A 20-second refresh covers lost publications even on a healthy socket. A series notice refreshes history without forcing the current reviewer onto another version.
 
 ## 7. PDF thumbnails and worker recovery
@@ -93,7 +93,7 @@ A lock alone would allow two conflicting decisions in sequence. The UI also send
 - **Migration history preserves identity.** Read [0002](../backend/alembic/versions/0002_pdf_pages.py) for page-one defaults, [0003](../backend/alembic/versions/0003_versions_threads.py) for grouping existing files as first versions and [0004](../backend/alembic/versions/0004_accounts.py) for nullable ownership and historical reviewer attribution. [0005](../backend/alembic/versions/0005_verified_email.py) defaults existing accounts to unverified and leaves unknown revision uploaders unset. The [assignment command](../backend/assign_ownership.py) targets unowned series explicitly. Registration never claims legacy data.
 - **Read and write checks have different jobs.** `accessible` projects the read policy in one query. `require` checks a specific action and can hold a shared grant lock until commit. The server makes this decision even if the client hides the button.
 - **Some extra reads buy simpler recovery.** `list_annotations` batches replies using `selectinload`. Live notifications invalidate that snapshot. There is no durable Redis event log to replay. See the [engineering review](../ENGINEERING_REVIEW.md) for measured query counts and remaining limits.
-- **Viewer state has several lifetimes.** `Workspace` owns drafts keyed by version and page. `DocumentReview` owns the open source and socket. Each `PageReview` owns its snapshot. A virtual page can disappear without discarding the whole document.
+- **Viewer state has several lifetimes.** `Workspace` owns drafts keyed by version and page. `DocumentReview` owns the open source and socket. Each `PageReview` uses `usePageReview` to own its snapshot and bitmap. A virtual page can disappear without discarding the whole document.
 
 ## 10. Failure and recovery checklist
 
@@ -107,3 +107,10 @@ A lock alone would allow two conflicting decisions in sequence. The UI also send
 | Correction decision returns 409 | Compare the displayed state to the latest thread. | Re-read the discussion before deciding again. Automatic replay could override another reviewer's choice. |
 
 Destructive cleanup requires stopping all API processes and other writers first. [guard](../backend/maintenance.py) coordinates processes sharing the local lock file. Apply mode additionally requests nonblocking table locks and `apply_finding` rechecks candidates. These locks cannot roll back an external deletion. Keep the application offline and inspect the remaining state after an interrupted run. Follow the [development guide](DEVELOPMENT.md) for the full Windows commands and precautions.
+
+## Following keyboard input and asynchronous work
+
+- [useDocuments](../frontend/src/useDocuments.ts) owns the URL, selection and library requests. New uploads and revisions share a file picker. A navigation counter lets an upload update the library without taking the reviewer back to a document they left. Unmount aborts the HTTP request. The server may already have committed, so reload before retrying an uncertain upload.
+- In [DocumentReview](../frontend/src/components/DocumentReview.tsx), a page can finish rendering before a paginated read fails. The loading effect releases that unattached canvas and cancels the other work. Once React displays a bitmap, cleanup waits for detachment. Writes may finish after navigation. The page key keeps a returning reader from loading ahead of that write.
+- [PdfReader](../frontend/src/components/PdfReader.tsx) uses effect events to read current page geometry from the wheel listener and layout effect. Scrolling updates the current page without retriggering zoom restoration. The toolbar keeps its download controls mounted during page changes so wrapped controls cannot repeatedly resize the fit-to-page viewport.
+- [keyboardRect](../frontend/src/geometry.ts) translates eight CSS pixels through the visible crop. Vertical page clipping changes the vertical scale independently. The saved fractions feed the same renderer and API as pointer input. Focusing a discussion draws a temporary outline outside the export bitmap.

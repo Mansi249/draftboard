@@ -27,6 +27,8 @@ When a chart moves in a new revision, the original comment stays attached to the
 3. **Submit a correction.** Upload a revision with notes. Attach a version and page reference to the original thread and submit it for review.
 4. **Decide.** Filter to **Awaiting Review**, follow the correction and accept it or request changes. Reopen a resolved discussion without losing its history.
 
+For [keyboard review](docs/DEVELOPMENT.md#keyboard-review), focus the canvas and press **Enter** to start a rectangle. Use **arrow keys** to move it and **Shift + arrows** to resize it. Press **Enter** again to add a comment or **Escape** to cancel.
+
 ## Technology Stack
 
 | Area | Technologies |
@@ -39,6 +41,7 @@ When a chart moves in a new revision, the original comment stays attached to the
 | Object storage | SeaweedFS (S3-compatible), Boto3 |
 | Infrastructure and CI | Docker, Docker Compose, Nginx, GitHub Actions |
 | Testing | pytest, Node.js test runner, Playwright |
+| Static analysis | ESLint for JavaScript and React Hooks, Ruff for Python |
 
 ## Architecture
 
@@ -65,11 +68,17 @@ The diagram shows the container build. The Windows development setup serves Reac
 
 **Concurrent version uploads.** FastAPI locks the document series row, increments its counter and commits a pending version before uploading to storage. A unique constraint on the series and version number prevents duplicates. The highest ready version stays current even when uploads finish out of order. Failed uploads can leave gaps in the numbering.
 
+**Usage limits and storage quotas.** Redis limits uploads, revisions, annotations and replies per user per minute. PostgreSQL locks the owner's row before checking total storage and reserving bytes. Pending uploads count alongside ready versions, so concurrent uploads across documents cannot spend the same remaining quota. See [limits and configuration](docs/DEVELOPMENT.md#request-budgets-and-storage).
+
+**Pagination and React state.** [`useDocuments`](frontend/src/useDocuments.ts) manages selection, uploads and library pages. The client follows API cursors through version history and each visible page's annotations. [`usePageReview`](frontend/src/components/DocumentReview.tsx) applies complete snapshots and discards stale reads, keeping correction links, markers, counts and filters consistent across batches.
+
 **Real-time synchronization.** REST writes commit to PostgreSQL before Redis Pub/Sub notifies WebSocket clients. Clients refresh the affected page from the API and reconcile on connection, reconnection and every 20 seconds. Duplicate notifications can trigger extra reads. A missed notification delays an update until the next refresh.
 
 **Presence and live cursors.** Each browser tab renews its Redis presence every 10 seconds with a 30-second expiry. Cursor movements stay out of PostgreSQL. A version-specific channel carries page events, while a separate series channel announces new revisions without switching the reader's view.
 
-**Authentication and access control.** Argon2id protects passwords. Expiring HttpOnly cookies identify server-side Redis sessions. Protected writes require a trusted origin and a session-bound CSRF header. Permissions cover historical versions, and active WebSockets recheck access every second. Previously signed download URLs can remain valid for up to 60 seconds after revocation.
+**Authentication and abuse controls.** Argon2id protects passwords. Expiring HttpOnly cookies identify Redis sessions. Protected writes require a trusted origin and a session-bound CSRF header. Login limits apply per IP, email/IP pair and account, with a separate allowance for returning browsers. Distributed attempts can still block unfamiliar browsers. Registration returns the same response for new and existing addresses and requires a separate login, reducing [account enumeration risks](ENGINEERING_REVIEW.md#security-and-scalability-follow-up).
+
+**WebSocket authorization.** Each API process batches Redis session reads and PostgreSQL permission checks every second, including for idle viewers. Revocation works even if a Pub/Sub message is missed. Permissions cover historical versions, though previously signed download URLs can remain valid for up to 60 seconds after revocation.
 
 **Background previews.** Celery queues the committed PDF version ID. A worker claims the job in PostgreSQL, renders the first page and saves a private PNG for that version. A claim timestamp prevents a delayed worker from completing a newer attempt. Transient failures get up to three retries. Operators can requeue failed or interrupted jobs while the original PDF remains readable.
 
@@ -81,16 +90,27 @@ The diagram shows the container build. The Windows development setup serves Reac
 
 ### Regression Baseline
 
+The earlier hosted revision had a 170-test baseline. The **181 passing tests** below reflect [local verification](ENGINEERING_REVIEW.md#latest-local-verification). These changes, including the new ESLint and Ruff workflow steps, have not yet been pushed or run on GitHub.
+
 | Suite | Tests passed | Coverage |
 | --- | ---: | --- |
-| Backend | 146 | Authentication, permissions, migrations, storage and recovery |
-| Geometry | 8 | Coordinate transforms, bounds, zoom and pan |
-| Playwright | 16 | Browser workflows, PDF rendering, collaboration and worker integration |
-| **Total** | **170** | |
+| Backend | 154 | Authentication, permissions, migrations, storage and recovery |
+| Geometry | 9 | Coordinate transforms, bounds, zoom, pan and keyboard placement |
+| Playwright | 18 | Keyboard review, pagination, PDF rendering, collaboration and worker integration |
+| **Total** | **181** | |
 
 ### Local Performance Measurements
 
-Four concurrent clients shared one authenticated session and made 160 requests per run through Nginx. The workload covered document listing, version history, annotation retrieval and URL signing.
+**WebSocket authorization.** A [local comparison](ENGINEERING_REVIEW.md#authorization-measurement) ran eight concurrent idle viewer monitors on one Linux event loop for three authorization cycles in 3.6 seconds. Each viewer had a distinct session, account and document. Both runs checked every session each cycle.
+
+| Operation | Before batching | After batching | Reduction |
+| --- | ---: | ---: | ---: |
+| PostgreSQL queries | 24 | 3 | 87.5% |
+| Redis commands | 24 GETs | 3 MGETs | 87.5% |
+
+The reduction measures authorization operations only. It excludes handshakes, presence and browser traffic and does not establish production throughput.
+
+**HTTP latency.** These earlier measurements predate the new limits and pagination. Four concurrent clients shared one authenticated session and made 160 requests per run through Nginx. The workload covered document listing, version history, annotation retrieval and URL signing.
 
 | Run | Median | p95 | p99 | Errors |
 | --- | ---: | ---: | ---: | ---: |

@@ -11,7 +11,7 @@ import pymupdf
 from botocore.exceptions import ClientError
 from fastapi import HTTPException, UploadFile
 from PIL import Image, UnidentifiedImageError
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.datastructures import Headers
@@ -22,7 +22,7 @@ import storage
 from access import require, role_for
 from config import settings
 from database import database_identity
-from models import Document, DocumentSeries
+from models import Document, DocumentSeries, User
 from schemas import DocumentOut
 
 logger = logging.getLogger(__name__)
@@ -199,6 +199,17 @@ def save_upload(db: Session, file: UploadFile, uid: UUID, series_id: UUID | None
         doc.series = series
         doc.version_number = series.next_version
         series.next_version += 1
+    # All revisions consume the series owner's budget, even when an editor uploads.
+    # NO KEY UPDATE serializes reservations across series without blocking FK checks.
+    # At READ COMMITTED the separate SUM sees the previous holder's committed bytes.
+    owner_id = doc.series.owner_id
+    db.execute(select(User.id).where(User.id == owner_id).with_for_update(key_share=True)).scalar_one()
+    used = db.execute(select(func.sum(Document.size_bytes)).join(DocumentSeries)
+                      .where(DocumentSeries.owner_id == owner_id)).scalar_one() or 0
+    if used + doc.size_bytes > settings.storage_quota_bytes:
+        raise HTTPException(409, "Document owner's storage quota exceeded")
+    # Pending rows are reservations. Compensation and offline cleanup release
+    # the same bytes by deleting the row, with no second counter to repair.
     db.add(doc)
     db.flush()
     # Snapshot values before commit expires ORM attributes. Reading doc afterwards

@@ -15,7 +15,7 @@ export class Missing extends Error {}
 let token = ''
 export function session(account: Account | null) { token = account?.csrf ?? '' }
 
-async function request<T>(path: string, options: RequestInit = {}, prefix = '/documents'): Promise<T> {
+async function request<T>(path: string, options: RequestInit = {}, prefix = '/documents', metadata?: (headers: Headers) => void): Promise<T> {
   const headers = new Headers(options.headers)
   // A late 401 from an old session must not sign out a newly authenticated account.
   const startedWith = token
@@ -29,6 +29,7 @@ async function request<T>(path: string, options: RequestInit = {}, prefix = '/do
     if (response.status === 404) throw new Missing(message)
     throw new Error(message ?? 'Request failed (' + response.status + ')')
   }
+  metadata?.(response.headers)
   return response.status === 204 ? undefined as T : response.json()
 }
 
@@ -37,8 +38,12 @@ export const verifyEmail = (code: string) => request<Account>('/verify-email', {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }),
 }, '/auth')
 export const logout = () => request<void>('/logout', { method: 'POST' }, '/auth')
-export const authenticate = (data: { email: string; password: string; name?: string }) =>
-  request<Account>(data.name ? '/register' : '/login', {
+export const register = (data: { email: string; password: string; name: string }) =>
+  request<{ message: string }>('/register', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+  }, '/auth')
+export const authenticate = (data: { email: string; password: string }) =>
+  request<Account>('/login', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
   }, '/auth')
 export const members = (id: string) => request<Member[]>('/' + id + '/collaborators')
@@ -49,16 +54,41 @@ export const share = (id: string, email: string, role: string) =>
 export const revoke = (id: string, user: string) =>
   request<void>('/' + id + '/collaborators/' + user, { method: 'DELETE' })
 
-export const documents = (signal: AbortSignal) => request<ReviewDocument[]>('', { signal })
+async function batch<T>(path: string, signal: AbortSignal, cursor?: string) {
+  const suffix = cursor ? (path.includes('?') ? '&' : '?') + 'after=' + encodeURIComponent(cursor) : ''
+  let next: string | undefined
+  const rows = await request<T[]>(path + suffix, { signal }, '/documents', headers => {
+    next = headers.get('X-Next-Cursor') ?? undefined
+  })
+  return { rows, next }
+}
+
+// References can target any historical version. Likewise a partial page of
+// rectangles would change marker numbers, filters and exports. Publish each
+// complete snapshot together and cancel the whole traversal on navigation.
+async function snapshot<T extends { id: string }>(path: string, signal: AbortSignal) {
+  const all = new Map<string, T>()
+  let cursor: string | undefined
+  do {
+    const { rows, next } = await batch<T>(path, signal, cursor)
+    const before = all.size
+    for (const row of rows) all.set(row.id, row)
+    if (next && (next === cursor || all.size === before)) throw new Error('Pagination did not advance.')
+    cursor = next
+  } while (cursor)
+  return [...all.values()]
+}
+
+export const documents = (signal: AbortSignal, cursor?: string) => batch<ReviewDocument>('', signal, cursor)
 
 export const versions = (series: string, signal: AbortSignal) =>
-  request<ReviewDocument[]>('/' + series + '/versions', { signal })
+  snapshot<ReviewDocument>('/' + series + '/versions', signal)
 
-export function upload(file: File, series?: string, notes?: string) {
+export function upload(file: File, series?: string, notes?: string, signal?: AbortSignal) {
   const body = new FormData()
   body.append('file', file)
   if (notes) body.append('notes', notes)
-  return request<ReviewDocument>(series ? '/' + series + '/versions' : '', { method: 'POST', body })
+  return request<ReviewDocument>(series ? '/' + series + '/versions' : '', { method: 'POST', body, signal })
 }
 
 export const documentInfo = (id: string, signal: AbortSignal) =>
@@ -67,7 +97,7 @@ export const documentInfo = (id: string, signal: AbortSignal) =>
 const pageQuery = (page: number) => page === 1 ? '' : '?page=' + page
 
 export const annotations = (id: string, page: number, signal: AbortSignal) =>
-  request<Annotation[]>('/' + id + '/annotations' + pageQuery(page), { signal })
+  snapshot<Annotation>('/' + id + '/annotations' + pageQuery(page), signal)
 
 export const createAnnotation = (id: string, page: number, draft: Draft) =>
   request<Annotation>('/' + id + '/annotations', {

@@ -25,6 +25,14 @@ class Settings(BaseSettings):
     postgres_user: str = Field(min_length=1)
     postgres_password: SecretStr = Field(min_length=1)
 
+    # Only a directly connected, explicitly trusted proxy may supply X-Real-IP.
+    trusted_proxy_ip: str = ""
+    uploads_per_minute: int = Field(default=30, ge=1)
+    revisions_per_minute: int = Field(default=20, ge=1)
+    annotations_per_minute: int = Field(default=120, ge=1)
+    replies_per_minute: int = Field(default=120, ge=1)
+    storage_quota_bytes: int = Field(default=1073741824, ge=1)
+
     redis_host: str = "127.0.0.1"
     redis_port: int = Field(default=16379, ge=1, le=65535)
     # The browser harness can interrupt Pub/Sub through a proxy while keeping sessions reachable.

@@ -39,11 +39,12 @@ const origin = 'http://127.0.0.1:5173'
 
 async function register(page: Page, name: string) {
   const email = crypto.randomUUID() + '@test.example'
-  const result = await page.request.post(api + '/auth/register', {
-    headers: { Origin: origin, 'X-Review-CSRF': 'sign-in' },
-    data: { email, name, password: crypto.randomUUID() },
-  })
-  expect(result.status()).toBe(201)
+  const headers = { Origin: origin, 'X-Review-CSRF': 'sign-in' }
+  const password = crypto.randomUUID()
+  const result = await page.request.post(api + '/auth/register', { headers, data: { email, name, password } })
+  expect(result.status()).toBe(202)
+  const login = await page.request.post(api + '/auth/login', { headers, data: { email, password } })
+  expect(login.status()).toBe(200)
   return email
 }
 
@@ -619,6 +620,10 @@ test('authenticated sharing, corrections, links and live revocation', async ({ p
     await editor.getByLabel('Email').fill(email)
     await editor.getByLabel('Password').fill(password)
     await editor.getByRole('button', { name: 'Register' }).click()
+    await expect(editor.getByRole('status')).toContainText('Registration request received')
+    await editor.getByLabel('Email').fill(email)
+    await editor.getByLabel('Password').fill(password)
+    await editor.getByRole('button', { name: 'Log in' }).click()
     await editor.getByText('Log out').click()
     await editor.getByLabel('Email').fill(email)
     await editor.getByLabel('Password').fill(password)
@@ -932,4 +937,75 @@ test('PDF pages, real worker preview and page-scoped collaboration', async ({ pa
   } finally {
     await peer.close()
   }
+})
+
+test('paged library keeps deep links and complete canvas discussions', async ({ page }) => {
+  await page.goto('/')
+  await upload(page, 'older.png')
+  const link = page.url()
+  const id = new URL(link).searchParams.get('document')
+  const { csrf } = await (await page.request.get(api + '/auth/me')).json()
+  for (const [i, comment] of ['First note', 'Second note'].entries()) {
+    const result = await page.request.post(api + '/documents/' + id + '/annotations', {
+      headers: { Origin: origin, 'X-Review-CSRF': csrf },
+      data: { comment, x: i * .5, y: .2, width: .3, height: .3 },
+    })
+    expect(result.status()).toBe(201)
+  }
+  await upload(page, 'newer.png')
+  // Exercise the real API and CORS headers at a small page size.
+  await page.route(url => url.origin === api && (url.pathname === '/documents' ||
+    url.pathname.endsWith('/annotations')), route => {
+    const url = new URL(route.request().url())
+    url.searchParams.set('limit', '1')
+    return route.continue({ url: url.href })
+  })
+  await page.goto(link)
+  await expect(page.locator('.viewer h2')).toContainText('older.png')
+  await expect(page.locator('li')).toContainText(['First note', 'Second note'])
+  await expect(page.locator('.document')).toHaveCount(1)
+  await page.getByText('Load more documents').click()
+  await expect(page.locator('.document')).toHaveCount(2)
+  await expect(page.getByText('Load more documents')).toHaveCount(0)
+})
+
+test('keyboard review moves, resizes, cancels, saves and discusses a region', async ({ page }) => {
+  await page.goto('/')
+  await upload(page, 'keyboard.png')
+  await page.getByLabel('Zoom in').press('Enter')
+  const canvas = page.locator('canvas')
+  await canvas.focus()
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('Escape')
+  await expect(page.getByLabel('New comment')).toHaveCount(0)
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('Shift+ArrowDown')
+  await page.keyboard.press('Enter')
+  const comment = page.getByLabel('New comment')
+  await expect(comment).toBeFocused()
+  await comment.fill('Keyboard region')
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Enter')
+  const item = page.getByRole('listitem')
+  await expect(item).toContainText('Keyboard region')
+  await expect(canvas).toBeFocused()
+  const id = new URL(page.url()).searchParams.get('document')
+  const [note] = await (await page.request.get(api + '/documents/' + id + '/annotations')).json()
+  expect(note.x).toBeGreaterThan(.425)
+  expect(note.y).toBeCloseTo(.425, 5)
+  expect(note.width).toBeCloseTo(.15, 5)
+  expect(note.height).toBeGreaterThan(.15)
+  await item.focus()
+  await expect(page.locator('.selection-mask')).toBeVisible()
+  await item.locator('summary').press('Enter')
+  await page.keyboard.press('Tab')
+  await expect(page.getByLabel('Reply')).toBeFocused()
+  await page.keyboard.type('Ready for review')
+  await page.getByText('Post reply').press('Enter')
+  await expect(item.locator('article')).toContainText('Ready for review')
+  await page.getByRole('button', { name: 'Resolve', exact: true }).press('Enter')
+  await expect(item.getByText('Resolved', { exact: true })).toBeVisible()
+  await item.getByText('Reopen').press('Enter')
+  await expect(item.getByText('Open', { exact: true })).toBeVisible()
 })

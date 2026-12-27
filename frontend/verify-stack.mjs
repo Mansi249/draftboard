@@ -19,11 +19,14 @@ async function register(name) {
   const page = await browser.newPage()
   const email = randomUUID() + '@test.example'
   const headers = { Origin: base, 'X-Review-CSRF': 'sign-in' }
+  const password = randomUUID()
   const result = await page.request.post(base + '/api/auth/register', {
-    headers, data: { name, email, password: randomUUID() },
+    headers, data: { name, email, password },
   })
-  assert.equal(result.status(), 201)
-  const { id, csrf } = await result.json()
+  assert.equal(result.status(), 202)
+  const login = await page.request.post(base + '/api/auth/login', { headers, data: { email, password } })
+  assert.equal(login.status(), 200)
+  const { id, csrf } = await login.json()
   return { page, email, id, headers: { ...headers, 'X-Review-CSRF': csrf } }
 }
 

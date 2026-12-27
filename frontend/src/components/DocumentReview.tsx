@@ -1,6 +1,6 @@
 /** Own one source and live connection per version, with independent annotation snapshots per visible page. */
 
-import { createContext, useContext, useEffect, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useEffectEvent, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import PdfReader, { type Slot } from './PdfReader'
 import { fit } from '../geometry'
@@ -13,7 +13,7 @@ import AnnotationList from './AnnotationList'
 // A return to the same document must read after its in-flight write settles.
 const writes = new Map<string, Promise<void>>()
 
-export const ReviewContext = createContext<{ user: Account; versions: ReviewDocument[]; page: number } | null>(null)
+export const ReviewContext = createContext<{ user: Account; versions: ReviewDocument[]; page: number; showComments: () => void } | null>(null)
 
 type Source = Awaited<ReturnType<typeof api.openDocument>>
 type Props = {
@@ -96,23 +96,23 @@ type PageProps = {
   setDraft: (draft: Draft | null) => void
 }
 
-/** Map a virtual page to its REST reads, writes and the shared sidebar when active. */
-function PageReview({ doc, source, live, page, slot, view, setView, draft, setDraft }: PageProps) {
+/** A virtual page owns its bitmap and discussion snapshot for the same lifetime. */
+function usePageReview(id: string, page: number, source: Source, revision: number,
+                       draft: PageProps['draft'], setDraft: PageProps['setDraft']) {
   const [asset, setImage] = useState<HTMLImageElement | HTMLCanvasElement>()
   const [feedback, setFeedback] = useState('')
   const [notes, setNotes] = useState<Annotation[]>([])
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const [retry, setRetry] = useState(0)
-  const id = doc.id
-  const revision = live.revisionFor(page)
-  const cursors = live.cursorsFor(page)
-  const move = (point: { x: number; y: number } | null) => live.move(point, page)
   const writeKey = id + ':' + page
   const [delayed, setDelayed] = useState(false)
   // A GET started before a mutation can finish after it. Compare this counter before replacing local state.
   const writeVersion = useRef(0)
   const loadedRevision = useRef(revision)
+  // Capture the generation at request start. An invalidation during a long
+  // traversal triggers a second snapshot without cancelling PDF rendering.
+  const currentRevision = useEffectEvent(() => revision)
 
   useEffect(() => () => {
     if (asset instanceof HTMLCanvasElement) asset.width = asset.height = 0
@@ -121,22 +121,36 @@ function PageReview({ doc, source, live, page, slot, view, setView, draft, setDr
   useEffect(() => {
     const controller = new AbortController()
     const signal = controller.signal
+    const startedAt = currentRevision()
+    let detached: HTMLCanvasElement | undefined
     async function load() {
       try {
         const [bitmap, saved] = await Promise.all([
-          source.render(page, signal),
+          source.render(page, signal).then(bitmap => {
+            if (bitmap instanceof HTMLCanvasElement) {
+              if (signal.aborted) bitmap.width = bitmap.height = 0
+              else detached = bitmap
+            }
+            return bitmap
+          }),
           Promise.resolve(writes.get(writeKey)).then(() => api.annotations(id, page, signal)),
         ])
         if (signal.aborted) return
-        loadedRevision.current = revision
+        loadedRevision.current = startedAt
         setNotes(saved)
+        detached = undefined
         setImage(bitmap)
       } catch (err) {
         if (!signal.aborted) setError(api.message(err))
+        controller.abort()
+        if (detached) detached.width = detached.height = 0
       }
     }
     void load()
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      if (detached) detached.width = detached.height = 0
+    }
   }, [id, page, source, retry, writeKey])
 
   useEffect(() => {
@@ -204,15 +218,36 @@ function PageReview({ doc, source, live, page, slot, view, setView, draft, setDr
     })
   }
 
-  const surface = asset ? <ImageViewer readOnly={doc.role === 'viewer'} image={asset} actions={slot?.actions} renderPage={doc.content_type === 'application/pdf' ? source.render : undefined} original={source.original} page={page} view={view} setView={setView} cursors={cursors} move={move} filename={doc.original_filename} notes={notes} draft={draft}
+  return { asset, feedback, setFeedback, notes, error, setError, busy, delayed, save, remove, discuss,
+    retry: () => { setError(''); setRetry(n => n + 1) } }
+}
+
+/** Map a virtual page to its REST reads, writes and the shared sidebar when active. */
+function PageReview({ doc, source, live, page, slot, view, setView, draft, setDraft }: PageProps) {
+  const { asset, feedback, setFeedback, notes, error, setError, busy, delayed, save, remove, discuss, retry } =
+    usePageReview(doc.id, page, source, live.revisionFor(page), draft, setDraft)
+  const { showComments } = useContext(ReviewContext)!
+  const [selected, highlight] = useState<string>()
+  const focusCanvas = () => document.getElementById('canvas-' + page)?.focus({ preventScroll: true })
+  const cursors = live.cursorsFor(page)
+  const move = (point: { x: number; y: number } | null) => live.move(point, page)
+  const surface = asset ? <ImageViewer
+          selected={selected ? notes.find(note => note.id === selected) : undefined}
+          readOnly={doc.role === 'viewer'} image={asset} actions={slot?.actions}
+          renderPage={doc.content_type === 'application/pdf' ? source.render : undefined}
+          original={source.original} page={page} view={view} setView={setView}
+          cursors={cursors} move={move} filename={doc.original_filename} notes={notes} draft={draft}
           onDraw={rect => {
             slot?.activate()
             setFeedback('')
             setError(rect ? '' : 'Draw a region at least 6 pixels wide and tall.')
-            if (rect) setDraft({ ...rect, comment: '' })
+            if (rect) {
+              showComments()
+              setDraft({ ...rect, comment: '' })
+            }
           }} /> : <div className="stage">{error ? <div>
             <p role="alert">{error}</p>
-            <button onClick={() => { setError(''); setRetry(n => n + 1) }}>Retry</button>
+            <button onClick={retry}>Retry</button>
           </div> : <p role="status">Opening page and annotations…</p>}
       </div>
   const sidebar = <aside>
@@ -221,15 +256,26 @@ function PageReview({ doc, source, live, page, slot, view, setView, draft, setDr
       {asset && <>
         <p aria-live="polite">{feedback}</p>
         {error && <p role="alert">{error}</p>}
-        {doc.role !== 'viewer' && draft && <form onSubmit={event => { event.preventDefault(); save() }}>
-          <label>New comment<textarea autoFocus required rows={4} maxLength={2000}
+        {doc.role !== 'viewer' && draft && <form onSubmit={event => {
+          event.preventDefault()
+          // Keep keyboard focus on this page when the submit button disappears.
+          if (event.currentTarget.querySelector(':focus-visible')) focusCanvas()
+          save()
+        }}>
+          <label>New comment<textarea onKeyDown={event => {
+            if (event.key === 'Escape' && !busy) {
+              event.preventDefault()
+              setDraft(null)
+              focusCanvas()
+            }
+          }} autoFocus required rows={4} maxLength={2000}
             placeholder="What needs attention?" value={draft.comment} disabled={busy === 'save'}
             onChange={event => setDraft({ ...draft, comment: event.target.value })} /></label>
           <button disabled={!!busy || !draft.comment.trim()}>{busy === 'save' ? 'Saving…' : 'Save'}</button>
           <button type="button" className="plain" disabled={busy === 'save'}
-            onClick={() => { setDraft(null); setError('') }}>Cancel</button>
+            onClick={() => { setDraft(null); setError(''); focusCanvas() }}>Cancel</button>
         </form>}
-        <AnnotationList doc={doc} notes={notes} busy={busy} remove={remove} discuss={discuss} />
+        <AnnotationList highlight={highlight} doc={doc} notes={notes} busy={busy} remove={remove} discuss={discuss} />
       </>}
     </aside>
   if (slot) return <>

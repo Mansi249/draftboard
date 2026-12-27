@@ -1,14 +1,15 @@
 """Serve the library by series and authorize file access by immutable version ID."""
 
+from datetime import datetime, timezone
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Request, Response, UploadFile
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Query, Request, Response, UploadFile
+from sqlalchemy import select, tuple_
+from sqlalchemy.orm import Session, aliased
 
-from access import accessible
-from auth import Current
+from access import accessible, require
+from auth import Current, usage
 import live
 import storage
 import thumbnails
@@ -37,6 +38,7 @@ async def single_file(request: Request, file: UploadFile) -> UploadFile:
 @router.post("", status_code=201)
 def upload_document(uid: Current, db: Database, tasks: BackgroundTasks,
                     file: Annotated[UploadFile, Depends(single_file)]) -> DocumentOut:
+    usage(uid, "uploads", settings.uploads_per_minute)
     # Also guard each write for ASGI servers running without lifespan events.
     with guard():
         result = save_upload(db, file, uid)
@@ -45,37 +47,79 @@ def upload_document(uid: Current, db: Database, tasks: BackgroundTasks,
     return result
 
 
-@router.get("", response_model=list[DocumentOut])
-def list_documents(uid: Current, db: Database):
-    # Filter before DISTINCT ON. A pending revision must never hide the last readable file.
-    # Version numbers follow reservation order even if two uploads finish in reverse order.
-    latest = (select(Document.id).where(Document.status == "ready")
-              .distinct(Document.series_id).order_by(Document.series_id, Document.version_number.desc()))
-    rows = db.execute(accessible(uid).where(Document.id.in_(latest))
-                      .order_by(Document.created_at.desc(), Document.id.desc()))
+Limit = Annotated[int, Query(ge=1, le=100)]
+Cursor = Annotated[str | None, Query(max_length=120)]
+
+
+def utc_stamp(stamp: str):
+    try:
+        when = datetime.fromisoformat(stamp)
+        if when.tzinfo == timezone.utc:
+            return when
+    except ValueError:
+        pass
+    raise HTTPException(422, "Invalid cursor")
+
+
+def boundary(after: str):
+    """Preserve PostgreSQL microseconds and break timestamp ties with the UUID."""
+    try:
+        stamp, identifier = after.split("|")
+        return utc_stamp(stamp), UUID(identifier)
+    except ValueError:
+        raise HTTPException(422, "Invalid cursor") from None
+
+
+def window(rows, response: Response, limit: int, *, history=False):
+    # One lookahead row avoids COUNT(*) and a final empty request.
+    if len(rows) > limit:
+        last = rows[limit - 1]
+        response.headers["X-Next-Cursor"] = (str(last.version_number) if history else
+            last.created_at.astimezone(timezone.utc).isoformat() + "|" + str(last.id))
+    return rows[:limit]
+
+
+def document_rows(db, query, limit):
     result = []
-    for doc, role in rows:
+    for doc, role in db.execute(query.limit(limit + 1)):
         doc.role = role
         result.append(doc)
     return result
 
 
+@router.get("", response_model=list[DocumentOut])
+def list_documents(uid: Current, db: Database, response: Response, limit: Limit = 50, after: Cursor = None):
+    # Test for newer ready versions independently of the cursor. Otherwise
+    # moving past a series could resurrect an older file on the next page.
+    newer = aliased(Document)
+    query = accessible(uid).where(~select(newer.id).where(
+        newer.series_id == Document.series_id, newer.status == "ready",
+        newer.version_number > Document.version_number).exists())
+    if after is not None:
+        query = query.where(tuple_(Document.created_at, Document.id) < boundary(after))
+    query = query.order_by(Document.created_at.desc(), Document.id.desc())
+    return window(document_rows(db, query, limit), response, limit)
+
+
 @router.get("/{series_id}/versions", response_model=list[DocumentOut])
-def history(series_id: UUID, uid: Current, db: Database):
-    versions = []
-    for doc, role in db.execute(accessible(uid).where(Document.series_id == series_id)
-                                .order_by(Document.version_number.desc())):
-        doc.role = role
-        versions.append(doc)
+def history(series_id: UUID, uid: Current, db: Database, response: Response, limit: Limit = 50,
+            after: Annotated[int | None, Query(gt=0, le=2147483647)] = None):
+    query = accessible(uid).where(Document.series_id == series_id)
+    if after is not None:
+        query = query.where(Document.version_number < after)
+    versions = document_rows(db, query.order_by(Document.version_number.desc()), limit)
     if not versions:
-        raise HTTPException(404, "Document not found")
-    return versions
+        if after is None:
+            raise HTTPException(404, "Document not found")
+        require(db, series_id, uid)
+    return window(versions, response, limit, history=True)
 
 
 @router.post("/{series_id}/versions", status_code=201)
 def upload_version(series_id: UUID, uid: Current, db: Database, tasks: BackgroundTasks,
                    file: Annotated[UploadFile, Depends(single_file)],
                    notes: Annotated[str | None, Form(max_length=2000)] = None) -> DocumentOut:
+    usage(uid, "revisions", settings.revisions_per_minute)
     if notes and "\x00" in notes:
         raise HTTPException(422, "Invalid revision notes")
     with guard():

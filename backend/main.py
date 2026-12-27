@@ -72,6 +72,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=live.ORIGINS,
     allow_credentials=True,
+    expose_headers=["X-Next-Cursor", "Retry-After"],
     allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
     allow_headers=["Content-Type", "X-Review-CSRF"],
 )

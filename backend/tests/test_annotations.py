@@ -284,7 +284,6 @@ def test_live_cursor_rejects_nonexistent_page(owner, documents):
 def test_live_heartbeat_and_protocol_order(owner, documents, monkeypatch):
     monkeypatch.setattr(live, "HEARTBEAT", 1)
     url = f"/documents/{documents[0]}/live"
-    reviewer = str(uuid4())
     with TestClient(app, headers=owner[1]) as browser:
         with browser.websocket_connect(url, headers={"origin": live.ORIGINS[1]}) as ws:
             assert ws.receive_json()["type"] == "ready"

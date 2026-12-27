@@ -9,14 +9,18 @@ from sqlalchemy.orm import Session
 from models import Document, DocumentSeries, Grant, User
 
 
-def accessible(uid: UUID, *columns):
+def accessible(uid: UUID | None, *columns, viewers=None):
     """One snapshot of file readiness, ownership and verified grant for reads."""
+    query = select(*columns or (Document,)).select_from(Document).join(DocumentSeries)
+    if viewers is not None:
+        query = query.join(viewers, viewers.c.doc == Document.id)
+        uid = viewers.c.uid
     owner = DocumentSeries.owner_id == uid
     # The owner comes from the series itself. Existing grants remain dormant
     # until the recipient proves mailbox control.
-    verified = select(User.id).where(User.id == uid, User.email_verified).exists()
+    verified = select(User.id).where(User.id == uid, User.email_verified).correlate_except(User).exists()
     role = case((owner, "owner"), else_=Grant.role)
-    return (select(*(columns or (Document,)), role).select_from(Document).join(DocumentSeries)
+    return (query.add_columns(role)
             .outerjoin(Grant, (Grant.series_id == Document.series_id) & (Grant.user_id == uid))
             .where(Document.status == "ready", DocumentSeries.owner_id.is_not(None),
                    or_(owner, Grant.role.is_not(None) & verified)))

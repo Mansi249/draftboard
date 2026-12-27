@@ -1,17 +1,19 @@
 """Keep threads anchored to the version and page on which the reviewer drew them."""
 
+from datetime import timezone
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.orm import selectinload
 
 import live
-from auth import Current
+from auth import Current, usage
+from config import settings
 from access import require
 from models import Annotation, Document, Reply
-from routers.documents import Database, get_document, ready
+from routers.documents import Cursor, Database, Limit, boundary, get_document, ready, utc_stamp, window
 from schemas import AnnotationCreate, AnnotationOut, ReplyCreate, Resolution
 
 router = APIRouter(prefix="/documents/{document_id}/annotations", tags=["Annotations"])
@@ -21,6 +23,7 @@ ReadyDocument = Annotated[Document, Depends(get_document)]
 @router.post("", status_code=201)
 def create_annotation(uid: Current, document_id: UUID, body: AnnotationCreate,
                       db: Database, tasks: BackgroundTasks) -> AnnotationOut:
+    usage(uid, "annotations", settings.annotations_per_minute)
     # Keep the document ready through the insert while allowing concurrent annotators.
     doc = db.scalar(ready.where(Document.id == document_id).with_for_update(read=True))
     if doc is None:
@@ -43,14 +46,33 @@ def check_page(doc: Document, page: int):
 
 
 @router.get("", response_model=list[AnnotationOut])
-def list_annotations(doc: ReadyDocument, db: Database, page: int = 1):
+def list_annotations(doc: ReadyDocument, db: Database, response: Response, page: int = 1,
+                     limit: Limit = 100, after: Cursor = None):
     check_page(doc, page)
-    return db.scalars(
+    query = (
         # Batch replies for the page so serialization doesn't issue one query per thread.
         select(Annotation).options(selectinload(Annotation.replies))
         .where(Annotation.document_id == doc.id, Annotation.page == page)
         .order_by(Annotation.created_at, Annotation.id)
-    ).all()
+    )
+    # Ascending traversal needs an upper bound or a busy discussion can
+    # keep extending the same fetch. Later additions arrive via reconciliation.
+    ceiling = None
+    if after is not None:
+        position, _, stamp = after.rpartition("~")
+        ceiling = utc_stamp(stamp)
+        query = query.where(tuple_(Annotation.created_at, Annotation.id) > boundary(position),
+                            Annotation.created_at <= ceiling)
+    rows = db.scalars(query.limit(limit + 1)).all()
+    result = window(rows, response, limit)
+    if len(rows) > limit:
+        if ceiling is None:
+            # One indexed seek only for a multi-batch page, never a full count.
+            ceiling = db.scalar(select(Annotation.created_at).where(
+                Annotation.document_id == doc.id, Annotation.page == page
+            ).order_by(Annotation.created_at.desc()).limit(1)) or result[-1].created_at
+        response.headers["X-Next-Cursor"] += "~" + ceiling.astimezone(timezone.utc).isoformat()
+    return result
 
 
 def lock_thread(db: Database, doc: Document, page: int, annotation_id: UUID) -> Annotation:
@@ -76,6 +98,7 @@ def save_thread(db: Database, note: Annotation, tasks: BackgroundTasks) -> Annot
 @router.post("/{annotation_id}/replies", status_code=201)
 def reply(uid: Current, annotation_id: UUID, body: ReplyCreate, doc: ReadyDocument,
           db: Database, tasks: BackgroundTasks, page: int = 1) -> AnnotationOut:
+    usage(uid, "replies", settings.replies_per_minute)
     note = lock_thread(db, doc, page, annotation_id)
     role = require(db, doc.series_id, uid, "owner", "editor", "reviewer")
     if (body.reference_id is None) != (body.reference_page is None):

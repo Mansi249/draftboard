@@ -8,6 +8,7 @@ type Props = {
   doc: ReviewDocument
   notes: Annotation[]
   remove: (id: string) => void
+  highlight: (id?: string) => void
   busy: string
   discuss: (note: Annotation, change: DiscussionChange, done?: () => void) => void
 }
@@ -28,7 +29,9 @@ export default function AnnotationList(props: Props) {
     </select>
     {!visible.length && <p>No {filter.toLowerCase()} discussions.</p>}
     <ol>
-      {visible.map(({ note, number }) => <li key={note.id}>
+      {visible.map(({ note, number }) => <li key={note.id} tabIndex={0}
+        aria-label={'Annotation ' + number + ', ' + status(note) + ', ' + note.comment}
+        onFocus={() => props.highlight(note.id)} onBlur={() => props.highlight()}>
         <span>{number}</span>
         <div><small>{note.author?.name ?? 'Legacy annotation'}</small><br/>{note.comment}</div>
         <Thread {...props} note={note} />

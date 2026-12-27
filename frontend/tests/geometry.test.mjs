@@ -2,7 +2,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { point, rectangle, pixels, fit, viewport, zoomAtCenter, imagePoint, viewPoint } from '../src/geometry.ts'
+import { keyboardRect, point, rectangle, pixels, fit, viewport, zoomAtCenter, imagePoint, viewPoint } from '../src/geometry.ts'
 
 const box = { left: 10, top: 20, width: 400, height: 200 }
 const region = { x: .25, y: .25, width: .5, height: .5 }
@@ -54,4 +54,18 @@ test('remote cursor projection inverts pointer mapping and clips offscreen point
       assert.equal(viewPoint({ x: .25, y: 1 }, crop), null)
     }
   }
+})
+
+test('keyboard edits use CSS steps and remain inside the visible PDF crop', () => {
+  const view = viewport(2, .25, .5, 2)
+  const initial = keyboardRect(null, view, box)
+  const moved = keyboardRect(initial, view, box, 8, -8)
+  assert.ok(Math.abs(moved.x - initial.x - .01) < 1e-9)
+  assert.ok(Math.abs(moved.y - initial.y + .01) < 1e-9)
+  const small = keyboardRect(moved, view, box, -999, -999, true)
+  assert.equal(small.width * 800, 6)
+  const edge = keyboardRect(small, view, box, 999, 999)
+  assert.equal(edge.x + edge.width, .75)
+  assert.equal(edge.y + edge.height, .75)
+  assert.equal(keyboardRect(null, fit, { width: 5, height: 50 }), null)
 })

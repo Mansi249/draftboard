@@ -13,10 +13,11 @@ from redis.asyncio import Redis
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
-from sqlalchemy import select
+from sqlalchemy import Uuid, column, select, values
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+import auth
 import database
 from auth import session_id, COOKIE, ORIGINS
 from access import accessible
@@ -70,13 +71,67 @@ def ready_version(document_id: UUID, token: str | None):
             return pages, series_id, uid, role
 
 
+def revalidate(checks):
+    """Batch session and permission reads without combining grants from different viewers."""
+    valid = set()
+    # Bound SQL parameters and Redis command size even on a busy instance.
+    for start in range(0, len(checks), 256):
+        batch = checks[start:start + 256]
+        identities = auth.sessions.mget([key for key, _, _ in batch])
+        pairs = {(doc, initial[2]) for (_, doc, initial), identity in zip(batch, identities)
+                 if identity == str(initial[2])}
+        if not pairs:
+            continue
+        viewers = values(column("doc", Uuid), column("uid", Uuid), name="viewers").data(list(pairs))
+        query = accessible(None, Document.id, Document.page_count,
+                           Document.series_id, viewers.c.uid, viewers=viewers)
+        with Session(database.engine) as db:
+            rows = set(db.execute(query))
+        # A second tab may have a different, already expired session for the same pair.
+        valid.update(check for check, identity in zip(batch, identities)
+                     if identity == str(check[2][2]) and (check[1], *check[2]) in rows)
+    return valid
+
+
+# One pending batch per event loop. Detach it before I/O so a newly joined
+# socket never inherits a check that started before its handshake.
+_pending = {}
+
+
+def discard_cancelled(task):
+    if task.cancelled():
+        _pending.pop(task.get_loop(), None)
+
+
+async def flush_checks(loop):
+    await asyncio.sleep(1)
+    waiting = _pending.pop(loop)
+    checks = list({check for future, check in waiting.items() if not future.cancelled()})
+    if not checks:
+        return
+    try:
+        allowed = await run_in_threadpool(revalidate, checks)
+    except Exception as exc:
+        for future in waiting:
+            if not future.done():
+                future.set_exception(exc)
+        return
+    for future, check in waiting.items():
+        if not future.done():
+            future.set_result(check in allowed)
+
+
 async def monitor(socket: WebSocket, document_id: UUID, initial):
-    """Recheck access even on idle sockets so logout and role changes take effect without a client message."""
-    # Recheck independently of traffic, including idle clients and missed notifications.
+    """Recheck even idle sockets. Missed Pub/Sub events cannot prolong access."""
+    loop = asyncio.get_running_loop()
+    check = (auth.key("session", socket.cookies[COOKIE]), document_id, initial)
     while True:
-        await asyncio.sleep(1)
-        version = await run_in_threadpool(ready_version, document_id, socket.cookies.get(COOKIE))
-        if version != initial:
+        if loop not in _pending:
+            _pending[loop] = {}
+            loop.create_task(flush_checks(loop)).add_done_callback(discard_cancelled)
+        future = loop.create_future()
+        _pending[loop][future] = check
+        if not await future:
             await socket.close(code=4403)
             return
 

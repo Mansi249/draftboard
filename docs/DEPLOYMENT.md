@@ -26,7 +26,7 @@ docker compose up -d --wait postgres redis seaweedfs
 .\backend\.venv\Scripts\python.exe -m alembic -c backend/alembic.ini upgrade head
 docker compose up -d --build --no-deps worker
 cd backend
-.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --no-proxy-headers --reload
 ```
 
 In another terminal run `cd C:\Project_2\frontend` and `npm.cmd run dev -- --host 127.0.0.1 --port 5173 --strictPort`. Open `http://127.0.0.1:5173`. Development uses ephemeral Redis, Windows clipboard verification and the original direct S3 CORS setup.
@@ -72,7 +72,7 @@ Production uses the standalone file without the verification override. Create a 
 
 Production Compose fixes `APP_ENV=production` and `COOKIE_SECURE=true`. Production validation requires HTTPS and independent secrets. The browser cookie is HttpOnly with SameSite Strict. Protected writes still require the session-bound CSRF header. API schema routes are disabled in production. The verification overlay sets `APP_ENV=test` and permits a loopback HTTP cookie. Use separate browser profiles for testing because cookies are scoped by host, not port.
 
-Terminate HTTPS at a trusted host proxy with the domain's certificate, automated renewal and an exact hostname allowlist. Reject unknown hosts, redirect HTTP to HTTPS and forward the original path and query to `127.0.0.1:WEB_PORT`. Support HTTP/1.1 Upgrade and Connection headers for WebSockets, at least 120 seconds of upstream read timeout and at least 11 MiB request bodies. Disable caching of API and signed responses. Strip client forwarding headers. The bundled Nginx clears forwarded IP and scheme and Uvicorn ignores proxy headers. This avoids trusting caller-provided addresses but the API's IP login limit is shared at the proxy. Configure per-client limits at the trusted edge and review the shared limit before public traffic. Never open backend ports to compensate for a failed proxy.
+Terminate HTTPS at a trusted host proxy with the domain's certificate, automated renewal and an exact hostname allowlist. Reject unknown hosts, redirect HTTP to HTTPS and forward the original path and query to `127.0.0.1:WEB_PORT`. Support HTTP/1.1 Upgrade and Connection headers for WebSockets, at least 120 seconds of upstream read timeout and at least 11 MiB request bodies. Disable caching of API and signed responses. Strip client forwarding headers. Uvicorn ignores proxy headers. Bundled Nginx strips forwarded headers and overwrites X-Real-IP with its peer address. By default the API ignores this header too, so clients share the proxy IP budget. Apply per-client limits at the trusted edge. To attribute clients individually, configure Nginx real_ip_header and set_real_ip_from for only the exact trusted edge that overwrites that header, and set TRUSTED_PROXY_IP to the stable direct Nginx peer seen by the API. Verify both hops and retest after network changes. Do not trust a whole Docker subnet. See [request budgets](DEVELOPMENT.md#request-budgets-and-storage) for API settings passed through production Compose. Never open backend ports to compensate for a failed proxy.
 
 ### Environment differences
 
@@ -147,7 +147,11 @@ docker compose @release up -d --wait --wait-timeout 180
 
 ## CI and release gates
 
-[GitHub Actions](../.github/workflows/verify.yml) runs three jobs on pushes and pull requests with read-only repository permissions. Each hosted runner starts clean. npm and pip downloads are cached using dependency manifests. The frontend job runs geometry tests, TypeScript and Vite. The integration job generates disposable credentials with [test_env.py](../scripts/test_env.py), builds a worker, starts development-style services, runs Alembic upgrade/check and pytest, then launches Chromium against two host API processes. The container job independently builds the three application images and runs the loopback stack verification with restart. The generated files stay on the ephemeral runners. No deployment credentials, image pushes or automatic rollouts are configured.
+[GitHub Actions](../.github/workflows/verify.yml) runs three jobs on pushes and pull requests with read-only repository permissions. Each hosted runner starts clean. npm and pip downloads are cached using dependency manifests. The frontend job runs ESLint, geometry tests, TypeScript and Vite. The integration job generates disposable credentials with [test_env.py](../scripts/test_env.py), builds a worker, starts development-style services, runs Ruff, Alembic upgrade/check and pytest, then launches Chromium against two host API processes. The container job independently builds the three application images and runs the loopback stack verification with restart. The generated files stay on the ephemeral runners. No deployment credentials, image pushes or automatic rollouts are configured.
+
+If the integration browser step fails, download the five-day `playwright-failure-<attempt>` artifact. From `frontend`, use `npx playwright show-trace <path-to-trace.zip>` to inspect action timing alongside the failure screenshot and reduced error context. The [filter](../scripts/playwright_artifacts.py) drops raw parameters, network data, page snapshots, source and free-form log messages. Never upload the raw test-results directory. Screenshots rely on this suite using only synthetic files and accounts with masked password and verification fields.
+
+To repeat the PDF case on a configured Linux test runner, run `CI=true PW_CHANNEL=chromium npm run test:e2e -- --grep 'PDF pages' --repeat-each=5` in `frontend`. When diagnosing fit-to-page navigation, compare the toolbar height, reader clientHeight and mounted pages. The export buttons stay mounted through page loads because a wrapped toolbar otherwise resizes every page, repeatedly cancelling the detail render.
 
 Local workflow syntax check from PowerShell:
 

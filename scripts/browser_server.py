@@ -24,9 +24,10 @@ from sqlalchemy import create_engine
 
 BACKEND = Path(__file__).resolve().parents[1] / "backend"
 sys.path.insert(0, str(BACKEND))
-import database
-import storage
-from config import settings
+# This script runs outside the backend package. Resolve its imports from BACKEND first.
+import database  # noqa: E402
+import storage  # noqa: E402
+from config import settings  # noqa: E402
 
 
 @contextmanager

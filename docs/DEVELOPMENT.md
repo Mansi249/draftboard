@@ -30,7 +30,7 @@ Only after a successful command, send the code privately to that **exact mailbox
 
 ### Assign pre-existing documents
 
-Register and verify the intended owner in the UI. A trusted local operator can then run these commands in another PowerShell terminal. Inspect the first count before using `--apply`. This assigns **all unowned series**, including their historical versions, and leaves existing owners alone. Refresh the library afterwards.
+Register, log in and verify the intended owner in the UI. A trusted local operator can then run these commands in another PowerShell terminal. Inspect the first count before using `--apply`. This assigns **all unowned series**, including their historical versions, and leaves existing owners alone. Refresh the library afterwards.
 
 ```powershell
 cd C:\Project_2\backend
@@ -50,7 +50,7 @@ Authors with writing access can submit corrections on their own threads. Authors
 
 ### Verify sharing and review
 
-1. Register two accounts in different browser profiles. Upload a PDF in one. Confirm its URL is inaccessible to the other.
+1. Register and log in to two accounts in different browser profiles. Upload a PDF in one. Confirm its URL is inaccessible to the other.
 2. Verify the second mailbox as described above. Use **Share**, enter the second registered email and choose Viewer. Copy the link and verify read-only access. Change the role to Editor and verify editing becomes available.
 3. Save an annotation. As editor, upload a revision with notes and confirm. Return to the original thread, enter a reply, choose the corrected version and page, then **Submit correction**.
 4. As owner, open the reference and verify the page. Go back, request changes, resubmit as editor and accept as owner. Verify both browsers show the resulting state. Reopen the discussion and confirm its history remains.
@@ -58,7 +58,7 @@ Authors with writing access can submit corrections on their own threads. Authors
 
 ### Local session protocol
 
-Registration and login accept JSON via `POST /auth/register` (name, email, password) and `POST /auth/login` (email, password). Use 12–256 characters. Argon2id hashes stay in PostgreSQL. Login and registration share a 60-second attempt window of eight per email and 60 per client address. A successful request rotates the opaque HttpOnly SameSite=Strict cookie. Redis database 2 stores session keys scoped to the PostgreSQL database with an absolute expiry of eight hours by default (`SESSION_SECONDS`). HTTP loopback uses `COOKIE_SECURE=false`. The application remains local only.
+Registration and login accept JSON via `POST /auth/register` (name, email, password) and `POST /auth/login` (email, password). Use 12–256 characters. Argon2id hashes stay in PostgreSQL. Valid registration requests return the same 202 message for new and existing addresses. Sign in separately. A successful login rotates the opaque HttpOnly SameSite=Strict cookie. Redis database 2 stores session keys scoped to the PostgreSQL database with an absolute expiry of eight hours by default (`SESSION_SECONDS`). HTTP loopback uses `COOKIE_SECURE=false`. The application remains local only.
 
 Use the frontend for writes. The API requires a trusted browser Origin and an `X-Review-CSRF` header on writes. Registration and login use `sign-in` with the explicit CORS allowlist. Other writes including `POST /auth/logout` use the session-bound value from `GET /auth/me`. Keep cookies, tokens and signed URLs private. WebSockets check origin, session and role on entry and every second. Redis session failures deny authenticated access until recovery. The isolated browser tests interrupt only the live Redis connection to test missed notifications.
 
@@ -110,7 +110,7 @@ cd ..
 docker compose up -d --build --no-deps worker
 docker compose exec -T worker celery -A thumbnails:app inspect ping --timeout 5
 cd backend
-.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --no-proxy-headers --reload
 ```
 
 In the second, start the web app.
@@ -202,15 +202,22 @@ docker compose exec -T postgres psql -U review_app -d document_review -c 'SELECT
 
 To follow a new PDF upload, run `docker compose logs -f --tail 40 worker` from the root. Watch the terminal **before** uploading a fresh PDF. Opening a saved PDF does not enqueue another task. Playwright uses its own disposable worker and prints that worker's task lines in test output. Check `docker compose exec -T worker celery -A thumbnails:app inspect active_queues` if the development worker is quiet. The worker logs task receipt, attempt, ready state, retries and final outcome at INFO or higher. Match the task UUID across messages. Rebuild with `docker compose up -d --build --no-deps worker` after worker code or logging changes. The library polls thumbnail status, so short jobs may go straight from queued to ready between polls.
 
+## Keyboard review
+
+Tab to a document and press Enter. Use the native Version History and Page number selectors with arrow keys, or activate Previous and Next. Tab to the active canvas and press Enter to start a region. Arrow keys move it eight displayed pixels. Shift plus arrows resize it from the bottom right. Escape cancels. Enter places it and focuses New comment. Tab to Save and press Enter. Tab through numbered discussions to highlight their regions, expand Reply with Enter, and use the available decision buttons. Viewers cannot start new annotations.
+
 ## Testing
 
 Leave the Compose services running. Run the backend and browser suites sequentially. Browser mailbox delivery uses an isolated test-only pipe and no real mail. Build the worker first with `docker compose build worker`. The PDF browser test uses the Docker CLI to run and stop its own Linux worker with a unique database, queue and bucket. Playwright maps the browser’s loopback port 5173 to a dedicated Vite server on port 15175. Leave 15175 free. The API tests and browser tests use disposable PostgreSQL databases and private buckets. The test account must be allowed to create and drop these resources.
 
 ```powershell
 cd C:\Project_2
+.\backend\.venv\Scripts\ruff.exe check backend scripts
 .\backend\.venv\Scripts\python.exe -m pytest -q
 .\backend\.venv\Scripts\python.exe -m pytest -q backend\tests\test_cleanup.py
 cd frontend
+npm.cmd run lint
+npm.cmd run typecheck
 npm.cmd test
 npm.cmd run build
 npm.cmd run test:e2e
@@ -377,7 +384,7 @@ docker compose up -d --wait
 cd backend
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m alembic upgrade head
-.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --no-proxy-headers --reload
 ```
 
 1. Upload a sample image in the signed-in application. In browser DevTools inspect the POST /documents response and copy the file UUID.
@@ -428,3 +435,11 @@ Use normalized coordinates measured from the top left. The origin must be in [0,
 Pending and unknown documents return 404. The API scopes deletes by both UUIDs. The caller must also have access to the parent series.
 
 Run the annotation tests from the project root with `.\backend\.venv\Scripts\python.exe -m pytest -q backend/tests/test_annotations.py`. They use only a temporary PostgreSQL database with synthetic document metadata.
+
+## Request budgets and storage
+
+Redis DB 2 enforces fixed 60-second windows across API instances. Registration and unrecognized logins have separate limits of 60 per address and five per address/email pair. Login also allows eight attempts across sources per email. A successful login sets a 30-day HttpOnly browser marker. It survives logout to reserve a separate returning-browser budget of 60 per address and eight per pair and account. Password, CSRF and session checks still apply. Clearing cookies or switching accounts loses that protection. A shared address may exhaust its budget. Wait for the 429 Retry-After interval.
+
+Per signed-in user, UPLOADS_PER_MINUTE, REVISIONS_PER_MINUTE, ANNOTATIONS_PER_MINUTE and REPLIES_PER_MINUTE default to 30, 20, 120 and 120. These count attempts reaching the handler, including failures. STORAGE_QUOTA_BYTES defaults to 1 GiB per series owner across all originals and revisions, including editor uploads. A 409 at capacity requires operator review. Check pending uploads with offline reconciliation before raising the quota. Ready files remain accessible even after lowering it. Derivative thumbnails, database storage and backups require separate capacity planning.
+
+Library and version requests default to 50 items, page-specific annotation requests to 100. Use limit=1 through 100 and pass X-Next-Cursor back as the URL-encoded after parameter on the same resource until the header is absent. Reload to see new items above a cursor.

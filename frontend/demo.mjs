@@ -31,7 +31,9 @@ async function account(name) {
     assert.ok(result.ok(), method + ' ' + path + ' returned ' + result.status())
     if (result.status() !== 204) return result.json()
   }
-  const user = await api('POST', '/auth/register', { data: { email, name, password: randomUUID() } })
+  const password = randomUUID()
+  await api('POST', '/auth/register', { data: { email, name, password } })
+  const user = await api('POST', '/auth/login', { data: { email, password } })
   headers['X-Review-CSRF'] = user.csrf
   const code = python('import sys,auth,uuid;print(auth.issue_challenge(uuid.UUID(sys.argv[1])))', user.id)
   await api('POST', '/auth/verify-email', { data: { code } })

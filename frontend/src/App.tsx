@@ -1,26 +1,18 @@
 /** Own library navigation and drafts above the shorter-lived version and page views. */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import AccountGate, { VerifyEmail } from './components/Account'
 import Sharing from './components/Sharing'
-import * as api from './api'
+import { useDocuments } from './useDocuments'
 import PdfPreview from './components/PdfPreview'
 import DocumentReview, { ReviewContext } from './components/DocumentReview'
-import type { Account, Draft, ReviewDocument } from './types'
-
-/** Read the logical series and optional pinned version from a shareable URL. */
-function selectedId() {
-  const params = new URL(location.href).searchParams
-  return { series: params.get('document'), version: params.get('version'), page: Number(params.get('page')) || 1 }
-}
+import type { Account, Draft } from './types'
 
 export default function App() {
   return <AccountGate>{(user, logout) => <Workspace key={user.id} user={user} logout={logout} />}</AccountGate>
 }
 
 function Workspace({ user, logout }: { user: Account; logout: () => void }) {
-  const confirmation = useRef<HTMLDialogElement>(null)
-  const [revisionFile, setRevisionFile] = useState<File>()
   const workspace = useRef<HTMLElement>(null)
   const [full, setFull] = useState(false)
   const [library, setLibrary] = useState(true)
@@ -33,123 +25,12 @@ function Workspace({ user, logout }: { user: Account; logout: () => void }) {
     return () => document.removeEventListener('fullscreenchange', changed)
   }, [])
 
-  const picker = useRef<HTMLInputElement>(null)
-  // An upload may finish after the user navigates away. Only its original navigation may select the result.
-  const navigation = useRef(0)
-  const uploadTarget = useRef<string | undefined>(undefined)
-  const [selection, setSelection] = useState(selectedId)
-  const active = selection.series
-  const [doc, setDoc] = useState<ReviewDocument>()
-  const [versions, setVersions] = useState<ReviewDocument[]>([])
-  const [checking, setChecking] = useState(false)
-  const [revision, setRevision] = useState(0)
-  const refreshHistory = useCallback(() => setRevision(n => n + 1), [])
-  const [historyError, setHistoryError] = useState('')
-  const [docs, setDocs] = useState<ReviewDocument[]>([])
-  const [loading, setLoading] = useState(true)
-  const [refresh, setRefresh] = useState(0)
-  const [uploading, setUploading] = useState(false)
-  const [uploaded, setUploaded] = useState('')
-  const [error, setError] = useState('')
+  const { confirmation, revisionFile, setRevisionFile, picker, uploadTarget, chooseFile, upload,
+    uploading, uploaded, error, setError, selection, active, doc, versions, latest, checking,
+    refreshHistory, historyError, docs, loading, more, loadMore, reload, select } = useDocuments(user.email_verified)
   // Virtual pages unmount as they scroll away. Key drafts by version and page so remounting restores the right one.
   const [drafts, setDrafts] = useState<Record<string, Draft | null>>({})
 
-  useEffect(() => {
-    function restore() {
-      navigation.current++
-      setDoc(undefined)
-      setVersions([])
-      setSelection(selectedId())
-    }
-    window.addEventListener('popstate', restore)
-    return () => window.removeEventListener('popstate', restore)
-  }, [])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    setLoading(true)
-    setError('')
-    api.documents(controller.signal)
-      .then(setDocs)
-      .catch(err => { if (!controller.signal.aborted) setError(api.message(err)) })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
-    return () => controller.abort()
-  }, [refresh, user.email_verified])
-
-  // An unpinned URL opens the latest once. Later snapshots only update the library.
-  useEffect(() => {
-    const { series, version } = selection
-    setHistoryError('')
-    if (!series) { setChecking(false); return }
-    const controller = new AbortController()
-    setChecking(true)
-    api.versions(series, controller.signal).then(rows => {
-      if (controller.signal.aborted) return
-      setVersions(rows)
-      const latest = rows[0]
-      setDoc(current => {
-        if (!current) return version ? rows.find(row => row.id === version) : latest
-        return current.role === latest.role ? current : rows.find(row => row.id === current.id)
-      })
-      setDocs(list => list.map(item =>
-        item.series_id === series && item.version_number <= latest.version_number && (item.id !== latest.id || item.role !== latest.role) ? latest : item))
-    }).catch(err => {
-      if (controller.signal.aborted) return
-      if (err instanceof api.Missing) {
-        setDoc(undefined)
-        setVersions([])
-        setDocs(list => list.filter(item => item.series_id !== series))
-        confirmation.current?.close()
-      }
-      setHistoryError(api.message(err))
-    }).finally(() => { if (!controller.signal.aborted) setChecking(false) })
-    return () => controller.abort()
-  }, [selection, revision, refresh, user.email_verified])
-
-  function select(item: ReviewDocument | null, mode: 'latest' | 'pin' | 'uploaded' = 'latest') {
-    const id = item?.series_id ?? null
-    const version = mode === 'pin' ? item?.id ?? null : null
-    setUploaded('')
-    navigation.current++
-    const url = new URL(location.href)
-    if (id) url.searchParams.set('document', id)
-    else url.searchParams.delete('document')
-    url.searchParams.delete('page')
-    if (version) url.searchParams.set('version', version)
-    else url.searchParams.delete('version')
-    if (url.href !== location.href) history.pushState(null, '', url)
-    if (id !== active) setVersions([])
-    // Inactive library entries can be stale. Resolve them against fresh history.
-    setDoc(current => {
-      if (mode === 'latest' && id !== active) return undefined
-      return current && item?.id === current.id ? current : item ?? undefined
-    })
-    setSelection({ series: id, version, page: 1 })
-  }
-
-  async function upload(file: File, target?: string, notes?: string) {
-    const start = navigation.current
-    setUploaded('')
-    setUploading(true)
-    setError('')
-    try {
-      const saved = await api.upload(file, target, notes)
-      setDocs(list => list.some(row => row.series_id === saved.series_id && row.version_number > saved.version_number)
-        ? list : [saved, ...list.filter(row => row.series_id !== saved.series_id)])
-      if (start === navigation.current) select(saved, 'uploaded')
-      setUploaded(target ? 'Version ' + saved.version_number + ' uploaded.' : 'Document uploaded.')
-    } catch (err) {
-      setError(api.message(err))
-    } finally {
-      setUploading(false)
-    }
-  }
-
-  const latest = versions[0]
-  function chooseFile(series?: string) {
-    uploadTarget.current = series
-    picker.current?.click()
-  }
   return <>
     <header>
       <h1><img src="/draftboard.svg" alt="" width="34" height="34" />DraftBoard</h1>
@@ -172,7 +53,7 @@ function Workspace({ user, logout }: { user: Account; logout: () => void }) {
       </button>
     </header>
     {error && <div className="banner" role="alert">{error}
-      <button className="plain" disabled={uploading || loading} onClick={() => setRefresh(n => n + 1)}>Reload list</button>
+      <button className="plain" disabled={uploading || loading} onClick={reload}>Reload list</button>
     </div>}
     <main ref={workspace} data-library={!doc || library} data-comments={!doc || comments}>
       {doc && <div className="workspace-tools">
@@ -238,8 +119,9 @@ function Workspace({ user, logout }: { user: Account; logout: () => void }) {
             {Object.keys(drafts).some(key => key.startsWith(item.id + ':') && drafts[key]) && ' · Draft'}</small>
         </button>)}
         </div>)}
+        {more && !loading && <button className="plain" onClick={loadMore}>Load more documents</button>}
       </nav>
-      {doc ? <ReviewContext.Provider value={{ user, versions, page: selection.page }}>
+      {doc ? <ReviewContext.Provider value={{ user, versions, page: selection.page, showComments: () => setComments(true) }}>
         <DocumentReview key={doc.id + doc.role} doc={doc} drafts={drafts} refreshHistory={refreshHistory}
         setDraft={(key, draft) => setDrafts(all => ({ ...all, [key]: draft }))} /></ReviewContext.Provider>
       : <section className="welcome">
